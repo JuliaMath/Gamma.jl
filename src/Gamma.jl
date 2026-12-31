@@ -1,6 +1,7 @@
 module Gamma
 
-    using LogExpFunctions: logmxp1
+    using ErrorFunctions: erfcx
+    using LogExpFunctions: log1pmx
 
     include("gamma_implementation.jl")
     include("loggamma.jl")

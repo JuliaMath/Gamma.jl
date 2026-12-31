@@ -3,9 +3,11 @@ uuid = "a0844989-3bd2-4988-8bea-c9407ab0941b"
 version = "1.2.2"
 
 [deps]
+ErrorFunctions = "2c39ee0e-4d4b-4c01-b2d1-d0afa8f63b50"
 LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
 
 [compat]
+ErrorFunctions = "1.1.1"
 LogExpFunctions = "1.0.1"
 SpecialFunctions = "2.7.2"
 julia = "1.10"

@@ -177,20 +177,65 @@ end
 ## Regularised incomplete gamma
 ####################################
 
-Base.@noinline function _ig_transition_exponent(a::T, z::T) where {T}
-    ratio = z / a
-    return a * log(a) - a + a * (Base.@inline logmxp1(ratio))
+# value * z^a exp(-z) / Γ(a)
+function _ig_scale(a::T, z::T, value::T) where {T}
+    if T <: Union{Float32,Float64} && a >= 12
+        # Γ(a) = sqrt(2π/a) (a/e)^a exp(tail). Pulling out (a/e)^a avoids cancelling
+        # terms of size a*log(a).
+        μ = (z - a) / a
+        ϕ = 2z < a ? log(z / a) - μ : log1pmx(μ)
+        tail = evalpoly(inv(a * a), _real_stirling_coeffs(T)) / a
+        return sqrt(a / (2 * T(π))) * _En_safeexpmult(a * ϕ - tail, value)
+    end
+    exponent = a * log(z) - z
+    if isreal(a)
+        x = real(a)
+        x isa Float64 && 0 < x < 12 && return _En_safeexpmult(exponent, value) / gamma(x)
+        # 1/Γ(a) = a/Γ(a+1), which is more accurate for small a.
+        logabs, sign = logabsgamma(x + 1)
+        return x * sign * _En_safeexpmult(exponent - logabs, value)
+    end
+    return _En_safeexpmult(exponent - loggamma(a), value)
 end
 
-_ig_exponent(a::Complex, z::Complex) = a * log(z) - z
-function _ig_exponent(a::T, z::T) where {T<:AbstractFloat}
-    if a >= oftype(a, 50) && z > 0
-        if oftype(a, 0.75) * a <= z <= oftype(a, 1.25) * a
-            z == a && return a * log(a) - a
-            return _ig_transition_exponent(a, z)
-        end
+# Taylor coefficients of η/(λ-1) in η, from the first power on, where λ - 1 - log(λ) = η²/2.
+_temme_coeffs(::Type{Float64}) = (
+    -0.3333333333333333, 0.08333333333333333, -0.014814814814814815,
+    0.0011574074074074073, 0.0003527336860670194, -0.0001787551440329218,
+    3.919263178522438e-5, -2.185448510679992e-6, -1.85406221071516e-6,
+    8.296711340953087e-7, -1.7665952736826078e-7, 6.707853543401498e-9,
+    1.0261809784240309e-8, -4.382036018453353e-9, 9.14769958223679e-10,
+    -2.5514193994946248e-11, -5.830772132550426e-11, 2.4361948020667415e-11,
+    -5.0276692801141755e-12, 1.1004392031956135e-13, 3.371763262400985e-13,
+    -1.392388722418162e-13, 2.8534893807047445e-14, -5.139111834242572e-16,
+    -1.9752288294349442e-15, 8.099521156704561e-16,
+)
+_temme_coeffs(::Type{Float32}) = (
+    -0.33333334f0, 0.083333336f0, -0.014814815f0, 0.0011574074f0, 0.00035273368f0,
+    -0.00017875514f0, 3.919263f-5, -2.1854485f-6, -1.8540622f-6,
+)
+
+# Temme's uniform expansion for large a and z near a. With λ = z/a and y = aη²/2,
+#   Q(a,z) = erfc(±sqrt(y))/2 + exp(-y) S(η) / sqrt(2πa), with the sign of η.
+# S comes from the backward recurrence of Gil, Segura & Temme, "Efficient and accurate
+# algorithms for the computation and inversion of the incomplete gamma function ratios",
+# SIAM J. Sci. Comput. 34 (2012).
+function _gamma_inc_temme(a::T, z::T) where {T}
+    μ = (z - a) / a
+    half_η² = -log1pmx(μ)
+    η = copysign(sqrt(2 * half_η²), μ)
+    y = a * half_η²
+    coeffs = _temme_coeffs(T)
+    β = βnext = S = zero(T)
+    for n = length(coeffs):-1:1
+        β, βnext = coeffs[n] + (n + 1) * βnext / a, β
+        S = muladd(S, η, β)
     end
-    return a * log(z) - z
+    # 1 + βnext/a is the Stirling correction factor of Γ(a).
+    R = S / ((1 + βnext / a) * sqrt(2 * T(π) * a))
+    # The smaller of p and q
+    tail = exp(-y) * (erfcx(sqrt(y)) / 2 + flipsign(R, μ))
+    return μ >= 0 ? (1 - tail, tail) : (tail, 1 - tail)
 end
 
 # Adapted from SpecialFunctions.jl 2.8.0 (MIT license).
@@ -256,13 +301,7 @@ function _gamma_lower_series_normalized(
         total += term
         if _En_converged(term, total, zero(total), tol)
             stable += 1
-            if stable >= 2
-                exponent = a * log(z) - z
-                gamma_argument = a + one(a)
-                return _gamma_lower_series_normalized_result(
-                    exponent, gamma_argument, total
-                )
-            end
+            stable >= 2 && return _ig_scale(a, z, total) / a
         else
             stable = 0
         end
@@ -272,82 +311,16 @@ function _gamma_lower_series_normalized(
     ))
 end
 
-function _gamma_lower_series_normalized_result(
-    exponent::T, gamma_argument::T, total::T
-) where {T<:AbstractFloat}
-    logabs, sign = logabsgamma(gamma_argument)
-    return sign * _En_safeexpmult(exponent - logabs, total)
-end
-
-function _gamma_lower_series_normalized_result(
-    exponent::Complex{T}, gamma_argument::Complex{T}, total::Complex{T}
-) where {T<:AbstractFloat}
-    if isreal(gamma_argument)
-        logabs, sign = logabsgamma(real(gamma_argument))
-        return sign * _En_safeexpmult(exponent - logabs, total)
-    end
-    return _En_safeexpmult(exponent - loggamma(gamma_argument), total)
-end
-
 function _gamma_inc_unsafe(a::T, z::T) where {T}
     if T === Float64 && 0 < a < 1 && 0 < z < 1.1
         return _gamma_inc_taylor_x(a, z)
-    end
-    if _gamma_lower_direct(a, z)
+    elseif T <: Union{Float32,Float64} && a >= 12 && a / 2 <= z <= 3 * (a / 2)
+        return _gamma_inc_temme(a, z)
+    elseif _gamma_lower_direct(a, z)
         p = _gamma_lower_series_normalized(a, z)
         return p, one(p) - p
     end
-    return _gamma_inc_from_upper(a, _expint_from_cf(1 - a, z, true), _ig_exponent(a, z))
-end
-
-function _gamma_inc_from_upper(a::Float64, scaled::Float64,
-                               exponent::Float64)
-    if 0 < a <= 11.5
-        denominator = gamma(a)
-        numerator = exp(exponent)
-        q = numerator * scaled / denominator
-        return one(q) - q, q
-    end
-    logabs, sign = logabsgamma(a)
-    q = sign * _En_safeexpmult(exponent - logabs, scaled)
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(a::T, scaled::T,
-                               exponent::T) where {T<:AbstractFloat}
-    logabs, sign = logabsgamma(a)
-    q = sign * _En_safeexpmult(exponent - logabs, scaled)
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(a::ComplexF64, scaled::ComplexF64,
-                               exponent::ComplexF64)
-    if isreal(a) && 0 < real(a) <= 11.5
-        denominator = gamma(real(a))
-        numerator = exp(exponent)
-        if isfinite(numerator) && !iszero(numerator)
-            q = numerator * scaled / denominator
-            isfinite(q) && !iszero(q) && return one(q) - q, q
-        end
-    end
-    q = if isreal(a)
-        logabs, sign = logabsgamma(real(a))
-        sign * _En_safeexpmult(exponent - logabs, scaled)
-    else
-        _En_safeexpmult(exponent - loggamma(a), scaled)
-    end
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(
-    a::Complex{T}, scaled::Complex{T}, exponent::Complex{T}
-) where {T<:AbstractFloat}
-    q = if isreal(a)
-        logabs, sign = logabsgamma(real(a))
-        sign * _En_safeexpmult(exponent - logabs, scaled)
-    else
-        _En_safeexpmult(exponent - loggamma(a), scaled)
-    end
+    q = _ig_scale(a, z, _expint_from_cf(1 - a, z, true))
     return one(q) - q, q
 end
 

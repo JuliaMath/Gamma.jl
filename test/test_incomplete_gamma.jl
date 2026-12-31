@@ -573,3 +573,30 @@ end
         @test _refmetric(Gamma.expintx(ν, z), exp(z) * ref) < big"1e-73"
     end
 end
+
+@testset "gamma_inc for large a" begin
+    reference(a, z) = setprecision(() -> Gamma.gamma_inc(big(a), big(z)), 192)
+    # The BigFloat path is independent of the uniform expansion.
+    for T in (Float32, Float64), a in T.((12, 15.5, 40, 300, 2000)),
+        r in T.((0.5, 0.8, 0.97, 1, 1.02, 1.2, 1.5))
+        z = r * a
+        pref, qref = reference(a, z)
+        p, q = Gamma.gamma_inc(a, z)
+        @test p + q == 1
+        got, ref = z < a ? (p, pref) : (q, qref)
+        # Rounding errors in the exponent grow with its size.
+        tolerance = (30 - 2 * log(Float64(ref) + floatmin())) * eps(T)
+        ref > 100 * floatmin(T) && @test _refmetric(got, ref) < tolerance
+    end
+    # Too large for the BigFloat series. From the uniform expansion in 200 bits.
+    for (a, z, pref, qref) in (
+        (1e6, 1.002e6, 0.9771959041012301372418, 0.02280409589876986275816),
+        (1e10, 1.00001e10, 0.8413447460725757653160, 0.1586552539274242346839),
+        (1e15, 9.9999997e14, 0.1713908558420923819407, 0.8286091441579076180592),
+    )
+        p, q = Gamma.gamma_inc(a, z)
+        @test p ≈ pref rtol=16eps()
+        @test q ≈ qref rtol=16eps()
+    end
+    @test @inferred(Gamma.gamma_inc(100f0, 101f0)) isa Tuple{Float32,Float32}
+end
