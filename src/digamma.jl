@@ -242,7 +242,7 @@ function _digamma(x::BigFloat)
     e <= -2 * max(precision(x), p0) && return -inv(x)
     x > 0 && p0 + 30 < e && return log(x)
 
-    return _bigfloat_guarded(_digamma_big, x)
+    return _bigfloat_guarded_relative(_digamma_big, x)
 end
 
 function _digamma(z::Complex{BigFloat})
@@ -255,5 +255,5 @@ function _digamma(z::Complex{BigFloat})
         return Complex{BigFloat}(_digamma(x), zero(BigFloat))
     end
 
-    return _bigfloat_guarded(_digamma_big, z)
+    return _bigfloat_guarded_relative(_digamma_big, z)
 end

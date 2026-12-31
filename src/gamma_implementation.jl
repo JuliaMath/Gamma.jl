@@ -128,12 +128,18 @@ end
 
 gamma_near_1(x) = evalpoly(x-one(x), (1.0, -0.5772156649015329, 0.9890559953279725, -0.23263776388631713))
 
-# exp(loggamma(x)) loses as many bits as loggamma(x) has before the binary point.
-function _gamma_guard(size::BigFloat)
-    1 < size < Inf || return 32
-    e = exponent(size)
-    return 32 + e + ndigits(e; base=2)
+# exp(loggamma(x)) loses as many bits as loggamma(x) has before the binary point. Past
+# 2^64 real x overflows or underflows. Complex x can lose accuracy there.
+function _gamma_extra_bits(x)
+    size = abs(x)
+    return 1 < size < Inf ? min(exponent(size), 64) + 7 : 0
 end
+
+# Γ(x) < 0 on (-1, 0), > 0 on (-2, -1), and so on
+_gamma_sign(x::BigFloat) = x < 0 && isodd(floor(x)) ? -1 : 1
+
+_gamma_big(x::BigFloat) = _gamma_sign(x) * exp(_logabsgamma_real_bigfloat(x))
+_gamma_big(z::Complex{BigFloat}) = exp(_loggamma_complex_bigfloat(z))
 
 # Round to the current precision.
 _round_big(x::BigFloat) = BigFloat(x)
@@ -144,19 +150,13 @@ function _gamma(x::BigFloat)
         throw(DomainError(x, "NaN result for non-NaN input."))
     end
     isfinite(x) || return x
-    p = precision(BigFloat)
     # Γ(x) = 1/x - γ + ...
-    (iszero(x) || exponent(x) < -p - 2) && return inv(x)
-    value = setprecision(p + _gamma_guard(abs(x))) do
-        y, sign = logabsgamma(x)
-        sign * exp(y)
-    end
-    return _round_big(value)
+    (iszero(x) || exponent(x) < -precision(BigFloat) - 2) && return inv(x)
+    return _bigfloat_guarded(_gamma_big, x, _gamma_extra_bits(x))
 end
 gamma(x::Complex) = iszero(imag(x)) ? complex(gamma(real(x))) : exp(loggamma(x))
 
 function gamma(x::Complex{BigFloat})
     iszero(imag(x)) && return complex(gamma(real(x)))
-    p = precision(BigFloat) + _gamma_guard(abs(x))
-    return _round_big(setprecision(() -> exp(loggamma(x)), p))
+    return _bigfloat_guarded(_gamma_big, x, _gamma_extra_bits(x))
 end

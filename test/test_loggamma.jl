@@ -448,3 +448,36 @@ end
         @test abs(loggamma(z) - ref) <= 4eps(BigFloat) * abs(ref)
     end
 end
+
+@testset "BigFloat gamma and loggamma very close to 1 and 2" begin
+    # These take minutes if the working precision grows with -log2(y).
+    y = ldexp(big"1.0", -100000)
+    γ = big(MathConstants.eulergamma)
+    for (n, dψ) in ((1, -γ), (2, 1 - γ))
+        z = complex(big(n), y) * big"1.0"
+        @test loggamma(z) ≈ dψ * y * im
+        @test real(gamma(z)) == 1
+        @test imag(gamma(z)) ≈ dψ * y
+    end
+
+    # around the switch to the first-order term
+    for p in (53, 256), n in (1, 2), k in p-12:4:p+40, d in (1, -1, im, 1 + im)
+        setprecision(p) do
+            z = setprecision(() -> n + ldexp(big"1.0", -k) * d, 4p)
+            for x in (z isa Real ? (z, complex(z)) : (z,))
+                ref = setprecision(() -> loggamma(x), 4p)
+                @test abs(loggamma(x) - ref) <= 2eps(BigFloat) * abs(ref)
+            end
+        end
+    end
+end
+
+@testset "BigFloat gamma for huge arguments" begin
+    # This takes minutes if the working precision grows with log2(x).
+    x = ldexp(big"1.0", 100000)
+    @test gamma(x) == Inf
+    @test iszero(gamma(complex(-x, big"1.0")))
+    x = ldexp(big"1.0", 56) + big"0.3"
+    ref = setprecision(() -> SpecialFunctions.gamma(BigFloat(x)), 700)
+    @test isfinite(ref) && abs(gamma(x) - ref) <= 4eps(BigFloat) * abs(ref)
+end

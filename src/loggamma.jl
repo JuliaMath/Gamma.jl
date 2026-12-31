@@ -387,28 +387,40 @@ function _logabsgamma_real_bigfloat(x::BigFloat)
     return lg
 end
 
-# Evaluate with guard precision and round back to the caller's precision.
-# The shift-and-undo in the Stirling evaluation cancels terms of size about
-# p*log(p), so the guard grows with the precision. Near the zeros of loggamma
-# at 1 and 2 the guard also grows with -exponent(x - 1) or -exponent(x - 2).
-# Near the other zeros, repeat with as many extra bits as the result is small.
-function _bigfloat_guarded(f, x)
-    p0 = precision(BigFloat)
-    guard = 16 + 2 * ndigits(p0; base=2)
-    d = min(abs(x - 1), abs(x - 2))
-    0 < d < 0.5 && (guard -= exponent(d))
-    y = setprecision(() -> f(x), p0 + guard)
-    small = isfinite(y) && !iszero(y) ? -exponent(abs(y)) : 0
-    if small > guard ÷ 2
-        y = setprecision(() -> f(x), p0 + guard + small)
+# The kernels above have no guard bits. These wrappers add them and round the result.
+# The shift-and-undo in the kernels cancels terms of size about p*log(p), so the guard
+# grows with the precision.
+_guard_bits() = 16 + 2 * ndigits(precision(BigFloat); base=2)
+
+function _bigfloat_guarded(f, x, extra=0)
+    return _round_big(setprecision(() -> f(x), precision(BigFloat) + _guard_bits() + extra))
+end
+
+# For functions with zeros: repeat with more bits while the result is too small for the guard.
+function _bigfloat_guarded_relative(f, x)
+    p, base = precision(BigFloat), _guard_bits()
+    guard = base
+    while true
+        y = setprecision(() -> f(x), p + guard)
+        small = isfinite(y) && !iszero(y) ? -exponent(abs(y)) : 0
+        small <= guard - base ÷ 2 && return _round_big(y)
+        guard = base + small
     end
-    return _round_big(y)
+end
+
+# loggamma(n + d) = digamma(n) d + O(d^2) for n = 1, 2, which is enough for tiny d.
+function _loggamma_guarded(f, x)
+    n = real(x) < 1.5 ? 1 : 2
+    if 0 < abs(x - n) < ldexp(one(BigFloat), -precision(BigFloat) - 8)
+        return _bigfloat_guarded(x -> (n - 1 - big(MathConstants.eulergamma)) * (x - n), x)
+    end
+    return _bigfloat_guarded_relative(f, x)
 end
 
 # Complex{BigFloat} entry point
 function _loggamma(z::Complex{BigFloat})
     iszero(imag(z)) && real(z) > 0 && return Complex(loggamma(real(z)))
-    return _bigfloat_guarded(_loggamma_complex_bigfloat, z)
+    return _loggamma_guarded(_loggamma_complex_bigfloat, z)
 end
 
 function _logabsgamma(x::BigFloat)
@@ -417,12 +429,11 @@ function _logabsgamma(x::BigFloat)
     elseif isinf(x)
         return x > 0 ? (x, 1) : (BigFloat(NaN), 1)
     elseif x > 0
-        return _bigfloat_guarded(_logabsgamma_real_bigfloat, x), 1
+        return _loggamma_guarded(_logabsgamma_real_bigfloat, x), 1
     elseif iszero(x)
         return BigFloat(Inf), Int(sign(1 / x))
     end
 
     isinteger(x) && return BigFloat(Inf), 1
-    # Γ(x) < 0 on (-1, 0), > 0 on (-2, -1), and so on
-    return _bigfloat_guarded(_logabsgamma_real_bigfloat, x), (isodd(floor(-x)) ? 1 : -1)
+    return _bigfloat_guarded_relative(_logabsgamma_real_bigfloat, x), _gamma_sign(x)
 end
