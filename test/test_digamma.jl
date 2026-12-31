@@ -185,6 +185,41 @@ end
     end
 end
 
+@testset "digamma conversions" begin
+    @test digamma(π) === digamma(Float64(π))
+    @test digamma(5//2) === digamma(2.5)
+    @test digamma(3) === digamma(3.0)
+    @test digamma(2 + 1im) === digamma(2.0 + 1.0im)
+    @test digamma(Float16(2.5)) === Float16(digamma(2.5f0))
+    @test digamma(ComplexF16(1, 1)) === ComplexF16(digamma(1f0 + 1f0im))
+end
+
+@testset "digamma(::Float32) relative to conditioning" begin
+    # Allow for a relative change of eps in x, which matters near the zeros.
+    for x in range(-20.003f0, 40f0; length=6001)
+        isinteger(x) && continue
+        ref = SpecialFunctions.digamma(Float64(x))
+        tol = eps(Float32) * (abs(ref) + abs(x * SpecialFunctions.trigamma(Float64(x))))
+        @test abs(digamma(x) - ref) <= 2 * tol
+    end
+    for x in range(-9.7f0, 9.7f0; length=60), y in range(-5f0, 5f0; length=20)
+        z = complex(x, y)
+        ref = SpecialFunctions.digamma(ComplexF64(z))
+        tol = eps(Float32) * (abs(ref) + abs(z * SpecialFunctions.trigamma(ComplexF64(z))))
+        @test abs(digamma(z) - ref) <= 2 * tol
+    end
+end
+
+@testset "digamma near its positive root" begin
+    for T in (Float32, Float64)
+        @test isnan(digamma(T(-Inf)))
+        for x in range(one(T), T(2); length=1001)
+            ref = setprecision(() -> SpecialFunctions.digamma(BigFloat(x)), 256)
+            @test abs(digamma(x) - ref) <= 4eps(T) * abs(ref)
+        end
+    end
+end
+
 @testset "BigFloat digamma" begin
     for p in (128, 256, 512)
         setprecision(p) do
