@@ -481,3 +481,26 @@ end
     ref = setprecision(() -> SpecialFunctions.gamma(BigFloat(x)), 700)
     @test isfinite(ref) && abs(gamma(x) - ref) <= 4eps(BigFloat) * abs(ref)
 end
+
+@testset "logabsgamma relative accuracy" begin
+    for T in (Float32, Float64)
+        @test logabsgamma(T(Inf)) === (T(Inf), 1)
+        @test isnan(logabsgamma(T(-Inf))[1])
+        for x in range(T(0.01), T(12); length=2000)
+            ref = SpecialFunctions.loggamma(big(x))
+            @test abs(loggamma(x) - ref) <= 8eps(T) * abs(ref)
+        end
+    end
+end
+
+@testset "logabsgamma($T) for negative x, relative to conditioning" for T in (Float32, Float64)
+    # Allow for a relative change of eps in x, which matters near the zeros.
+    for x in range(T(-20.003), T(-0.001); length=4001)
+        isinteger(x) && continue
+        ref, sgn = SpecialFunctions.logabsgamma(big(x))
+        tol = eps(T) * (abs(ref) + abs(x * SpecialFunctions.digamma(big(x))))
+        y, s = logabsgamma(x)
+        @test abs(y - ref) <= 2.5 * tol
+        @test s == sgn
+    end
+end
