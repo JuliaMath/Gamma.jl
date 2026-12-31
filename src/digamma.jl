@@ -192,25 +192,7 @@ function _bernoulli_scaled(n::Int)
     end
 end
 
-function _digamma_asymptotic_big(z::BigFloat)
-    psi = log(z) - inv(2z)
-    w = inv(z * z)
-    threshold = ldexp(one(BigFloat), -precision(BigFloat) - 8) *
-                max(abs(psi), one(BigFloat))
-    t = one(z)
-    n = 1
-    while true
-        t *= w
-        t /= 2n * (2n +1)
-        term = t * _bernoulli_scaled(n) / 2n
-        abs(term) <= threshold && break
-        psi -= term
-        n += 1
-    end
-    return psi
-end
-
-function _digamma_asymptotic_big(z::Complex{BigFloat})
+function _digamma_asymptotic_big(z::Union{BigFloat, Complex{BigFloat}})
     psi = log(z) - inv(2z)
     w = inv(z * z)
     threshold = ldexp(one(BigFloat), -precision(BigFloat) - 8) *
@@ -230,17 +212,7 @@ end
 
 _digamma_cutoff_big() = max(2, (precision(BigFloat) + 3) ÷ 4)
 
-function _digamma_positive_big(z::BigFloat)
-    cutoff = _digamma_cutoff_big()
-    s = zero(z)
-    while z < cutoff
-        s += inv(z)
-        z += 1
-    end
-    return _digamma_asymptotic_big(z) - s
-end
-
-function _digamma_positive_big(z::Complex{BigFloat})
+function _digamma_positive_big(z::Union{BigFloat, Complex{BigFloat}})
     cutoff = _digamma_cutoff_big()
     cutoff2 = BigFloat(cutoff)^2
     s = zero(z)
@@ -270,13 +242,7 @@ function _digamma(x::BigFloat)
     e <= -2 * max(precision(x), p0) && return -inv(x)
     x > 0 && p0 + 30 < e && return log(x)
 
-    setprecision(p0 + max(16, ndigits(p0; base=2) + 8)) do
-        xhi = BigFloat(x)
-        yhi = _digamma_big(xhi)
-        setprecision(p0) do
-            return BigFloat(yhi)
-        end
-    end
+    return _bigfloat_guarded(_digamma_big, x)
 end
 
 function _digamma(z::Complex{BigFloat})
@@ -289,12 +255,5 @@ function _digamma(z::Complex{BigFloat})
         return Complex{BigFloat}(_digamma(x), zero(BigFloat))
     end
 
-    p0 = precision(BigFloat)
-    setprecision(p0 + max(16, ndigits(p0; base=2) + 8)) do
-        zhi = Complex{BigFloat}(x, y)
-        yhi = _digamma_big(zhi)
-        setprecision(p0) do
-            return Complex{BigFloat}(real(yhi), imag(yhi))
-        end
-    end
+    return _bigfloat_guarded(_digamma_big, z)
 end

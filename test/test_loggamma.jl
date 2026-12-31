@@ -1,4 +1,5 @@
-using Gamma: gamma, loggamma, logabsgamma, logfactorial, _loggamma_oracle64_point
+using Gamma: gamma, loggamma, logabsgamma, logfactorial
+import Gamma
 
 @testset "loggamma type inference and return type" begin
     @testset "T: $T" for T in (Float16, Float32, Float64, BigFloat,
@@ -198,8 +199,8 @@ end
                     Lm = loggamma(z_minus)
                     Lp = loggamma(z_plus)
 
-                    zf_minus = _loggamma_oracle64_point(z_minus)
-                    zf_plus  = _loggamma_oracle64_point(z_plus)
+                    zf_minus = ComplexF64(z_minus)
+                    zf_plus  = ComplexF64(z_plus)
                     Lf_minus = loggamma(zf_minus)
                     Lf_plus  = loggamma(zf_plus)
 
@@ -212,26 +213,11 @@ end
                     @test kdiff != 0
                     @test isapprox(Lm - Lp, (2*big(pi))*BigFloat(kdiff)*im; rtol=0, atol=big"1e-70")
                 end
-                # Additional _loggamma_oracle64_point nudge tests at Float64 pole
-                n    = -3
-                x64  = Float64(n)
-                δp64 = nextfloat(x64) - x64
-                δm64 = x64 - prevfloat(x64)
-                ε64  = eps(Float64)
-
-                # right of pole: rez > n but Float64(rez) == n → nextfloat
-                rezR = BigFloat(x64) + BigFloat(δp64)/4
-                zR   = Complex{BigFloat}(rezR,  BigFloat(ε64)/4)
-                zfR  = _loggamma_oracle64_point(zR)
-                @test real(zfR) == nextfloat(x64)
-                @test abs(imag(zfR)) ≤ 2ε64
-
-                # left of pole: rez < n but Float64(rez) == n → prevfloat
-                rezL = BigFloat(x64) - BigFloat(δm64)/4
-                zL   = Complex{BigFloat}(rezL, -BigFloat(ε64)/4)
-                zfL  = _loggamma_oracle64_point(zL)
-                @test real(zfL) == prevfloat(x64)
-                @test abs(imag(zfL)) ≤ 2ε64
+                # Within Float64 rounding of a pole, on either side of it and of the cut
+                for dx in (-1, 1), dy in (-1, 1)
+                    z = Complex{BigFloat}(-3 + dx * exp2(big(-60)), dy * exp2(big(-60)))
+                    @test loggamma(z) ≈ loggamma(z + 1) - log(z) rtol=big"1e-36"
+                end
             end
         end
     end
@@ -429,4 +415,36 @@ end
         threaded[i] = setprecision(() -> logabsgamma(BigFloat(0.625))[1], ps[i])
     end
     @test threaded == serial
+end
+
+@testset "BigFloat gamma for large arguments and at poles" begin
+    @test gamma(big(0)) == gamma(0) == Inf
+    @test_throws DomainError gamma(big(-1))
+    @test_throws DomainError gamma(big(-Inf))
+    @test gamma(big(0.0)) == Inf && gamma(big(-0.0)) == -Inf
+    for x in (big(2.0)^-(2^45), -big(2.0)^-(2^45), big(2.0)^-300)
+        @test gamma(x) == inv(x)
+    end
+    for x in (big"1e15" + big"0.3", big"-1e12" + big"0.3")
+        ref = setprecision(() -> SpecialFunctions.gamma(BigFloat(x)), 700)
+        @test abs(gamma(x) - ref) <= 4eps(BigFloat) * abs(ref)
+    end
+end
+
+@testset "BigFloat logabsgamma near a negative zero" begin
+    x = big"-2.4570247382208005915527955405234831229547305093929"
+    ref = setprecision(() -> SpecialFunctions.logabsgamma(BigFloat(x))[1], 900)
+    @test abs(logabsgamma(x)[1] - ref) <= 4eps(BigFloat) * abs(ref)
+end
+
+@testset "Complex{BigFloat} loggamma branch for large arguments" begin
+    for e in (3, 8, 16, 20, 33, 60), s in (1, -1), t in (1, -1)
+        z = big(10.0)^e * complex(s * big"0.8", t * big"0.3")
+        # Stirling series, which gives the principal branch
+        ref = setprecision(1000) do
+            sum(c / z^(2k - 1) for (k, c) in enumerate(Gamma._stirling_coeffs(BigFloat, 20))) +
+            (z - big"0.5") * log(z) - z + log(2big(π)) / 2
+        end
+        @test abs(loggamma(z) - ref) <= 4eps(BigFloat) * abs(ref)
+    end
 end

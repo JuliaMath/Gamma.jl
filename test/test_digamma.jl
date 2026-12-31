@@ -340,3 +340,9 @@ end
         end
     end
 end
+
+@testset "BigFloat digamma near its positive root" begin
+    x = big"1.4616321449683623412626595423257213284681962040064463512959884"
+    ref = setprecision(() -> SpecialFunctions.digamma(BigFloat(x)), 900)
+    @test abs(digamma(x) - ref) <= 4eps(BigFloat) * abs(ref)
+end

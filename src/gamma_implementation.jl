@@ -121,39 +121,42 @@ function gamma(n::Integer)
     n > 20 && return gamma(float(n))
     @inbounds return FT(factorial(n-1))
 end
-gamma(n::BigInt) = BigFloat(factorial(n-1))
+function gamma(n::BigInt)
+    n < 0 && throw(DomainError(n, "`n` must not be negative."))
+    return iszero(n) ? BigFloat(Inf) : BigFloat(factorial(n-1))
+end
 
 gamma_near_1(x) = evalpoly(x-one(x), (1.0, -0.5772156649015329, 0.9890559953279725, -0.23263776388631713))
 
+# exp(loggamma(x)) loses as many bits as loggamma(x) has before the binary point.
+function _gamma_guard(size::BigFloat)
+    1 < size < Inf || return 32
+    e = exponent(size)
+    return 32 + e + ndigits(e; base=2)
+end
+
+# Round to the current precision.
+_round_big(x::BigFloat) = BigFloat(x)
+_round_big(z::Complex{BigFloat}) = Complex(BigFloat(real(z)), BigFloat(imag(z)))
+
 function gamma(x::BigFloat)
-    if x < 0 || !isfinite(x)
-        isinteger(x) && throw(DomainError(x, "NaN result for non-NaN input."))
-        if !isfinite(x)
-            x == -Inf && throw(DomainError(x, "NaN result for non-NaN input."))
-            return x
-        end
+    if x == -Inf || (x < 0 && isinteger(x))
+        throw(DomainError(x, "NaN result for non-NaN input."))
     end
+    isfinite(x) || return x
     p = precision(BigFloat)
-    guard = max(32, ndigits(p; base=2) + 16)
-    return setprecision(p + guard) do
-        xhi = BigFloat(x)
-        y, sign = logabsgamma(xhi)
-        setprecision(p) do
-            BigFloat(sign * exp(y))
-        end
+    # Γ(x) = 1/x - γ + ...
+    (iszero(x) || exponent(x) < -p - 2) && return inv(x)
+    value = setprecision(p + _gamma_guard(abs(x))) do
+        y, sign = logabsgamma(x)
+        sign * exp(y)
     end
+    return _round_big(value)
 end
 gamma(x::Complex) = iszero(imag(x)) ? complex(gamma(real(x))) : exp(loggamma(x))
 
 function gamma(x::Complex{BigFloat})
     iszero(imag(x)) && return complex(gamma(real(x)))
-    p = precision(BigFloat)
-    guard = max(32, ndigits(p; base=2) + 16)
-    return setprecision(p + guard) do
-        xhi = Complex{BigFloat}(BigFloat(real(x)), BigFloat(imag(x)))
-        value = exp(loggamma(xhi))
-        setprecision(p) do
-            Complex{BigFloat}(BigFloat(real(value)), BigFloat(imag(value)))
-        end
-    end
+    p = precision(BigFloat) + _gamma_guard(abs(x))
+    return _round_big(setprecision(() -> exp(loggamma(x)), p))
 end
