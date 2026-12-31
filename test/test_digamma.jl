@@ -210,6 +210,16 @@ end
     end
 end
 
+@testset "digamma near its positive root" begin
+    for T in (Float32, Float64)
+        @test isnan(digamma(T(-Inf)))
+        for x in range(one(T), T(2); length=1001)
+            ref = setprecision(() -> SpecialFunctions.digamma(BigFloat(x)), 256)
+            @test abs(digamma(x) - ref) <= 4eps(T) * abs(ref)
+        end
+    end
+end
+
 @testset "BigFloat digamma" begin
     for p in (128, 256, 512)
         setprecision(p) do
