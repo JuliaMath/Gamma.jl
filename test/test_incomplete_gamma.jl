@@ -317,9 +317,7 @@ end
              maxiter=1
          )),
         (:lower_incomplete_gamma_series, 1,
-         () -> Gamma._gamma_lower_series(0.5, 0.5; maxiter=1)),
-        (:normalized_lower_incomplete_gamma_series, 1,
-         () -> Gamma._gamma_lower_series_normalized(0.5, 0.5; maxiter=1)),
+         () -> Gamma._gamma_lower_sum(0.5, 0.5; maxiter=1)),
     )
     for (algorithm, iterations, f) in forced_failures
         err = try
@@ -665,4 +663,53 @@ end
     @test gamma(3, -1) ≈ exp(1)
     @test_throws DomainError gamma(-2.0, -1.0)
     @test_throws DomainError gamma(2.5, -1.0)
+end
+
+@testset "large imaginary order" begin
+    # Γ(a,z) = Γ(a) - z^a Σ (-z)^k / (k! (a+k))
+    function reference(a, z)
+        setprecision(900) do
+            a, z = Complex{BigFloat}(a), Complex{BigFloat}(z)
+            term = one(z)
+            total = term / a
+            for k = 1:900
+                term *= -z / k
+                total += term / (a + k)
+            end
+            gamma(a) - z^a * total
+        end
+    end
+    relerr(x, ref) = Float64(abs(x - ref) / abs(ref))
+    for a in (-18.0 + 6im, -2.3 + 41im, 4.6 - 28im, 13.2 + 12im, 22.0 - 3.5im),
+        r in (0.05, 0.6, 1.1, 1.6, 2.5), θ in (-3.1, -2.4, -1.2, 0.3, 1.7, 2.6, 3.1)
+
+        z = r * abs(imag(a)) * cis(θ)
+        ref = reference(a, z)
+        @test relerr(gamma(a, z), ref) < 1e-10
+        ν = 1 - a
+        @test relerr(Gamma.expint(ν, z), reference(1 - big(ν), z) * exp(-(1 - big(ν)) * log(big(z)))) < 1e-10
+    end
+end
+
+@testset "BigFloat gamma_inc for large a" begin
+    for (a, z) in ((400, 390), (400, 590), (3000, 3010), (3000, 1600))
+        p, q = Gamma.gamma_inc(big(float(a)), big(float(z)))
+        # Q(a,z) = exp(-z) Σ_{k<a} z^k/k! for integer a
+        ref = setprecision(2500) do
+            term = total = big(1.0)
+            for k = 1:a-1
+                term *= big(z) / k
+                total += term
+            end
+            total * exp(-big(z))
+        end
+        @test abs(q - ref) <= 4eps(BigFloat) * ref
+        @test abs(p - (1 - ref)) <= 4eps(BigFloat) * (1 - ref)
+    end
+    for (a, z) in ((1e10, 1.00001e10), (1e15, 1e15 - 3e7))
+        p, q = Gamma.gamma_inc(big(a), big(z))
+        p2, q2 = setprecision(() -> Gamma.gamma_inc(big(a), big(z)), 700)
+        @test abs(p - p2) <= 4eps(BigFloat) * p2
+        @test abs(q - q2) <= 4eps(BigFloat) * q2
+    end
 end

@@ -45,36 +45,34 @@ end
 ## Shared numerical methods
 ####################################
 
-function _gamma_lower_series(a::T, z::T;
-                             maxiter::Union{Nothing,Int}=nothing) where {T}
-    if z isa Real && z < 0
-        lower = _En_safeexpmult(a * log(-z), _gamma_lower_negative_sum(a, z))
-        return iseven(a) ? lower : -lower
-    end
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
+# Σ_{n≥0} z^n / ((a+1)...(a+n)), so that γ(a,z) = z^a exp(-z) / a times this
+function _gamma_lower_sum(a::T, z::T; maxiter::Union{Nothing,Int}=nothing) where {T}
+    tol = 8 * eps(real(T))
     cap = isnothing(maxiter) ? 50_000 : maxiter
-    term = one(z) / a
-    total = term
+    term = total = one(z)
     stable = 0
     for n = 1:cap
         term *= z / (a + n)
         total += term
-        if _En_converged(term, total, zero(total), tol)
-            stable += 1
-            stable >= 2 &&
-                return _En_safeexpmult(a * log(z) - z, total)
-        else
-            stable = 0
-        end
+        stable = _En_converged(term, total, total, tol) ? stable + 1 : 0
+        stable >= 2 && return total
     end
     throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, cap))
 end
 
+function _gamma_lower_series(a::T, z::T) where {T}
+    if z isa Real && z < 0
+        lower = _En_safeexpmult(a * log(-z), _gamma_lower_negative_sum(a, z))
+        return iseven(a) ? lower : -lower
+    end
+    return _En_safeexpmult(a * log(z) - z, _gamma_lower_sum(a, z) / a)
+end
+
 # Whether to compute γ(a,z) by its series rather than from Γ(a,z). For Re(a) < 0 the
-# series cancels, while Γ(a,z) is accurate everywhere.
+# series cancels unless Im(a) is large, while Γ(a,z) is accurate everywhere.
 function _gamma_lower_direct(a::T, z::T) where {T}
     z isa Real && z < 0 && return true
+    abs(imag(a)) > 2 && _En_use_gamma_series(1 - a, z) && return true
     real(a) < 0 && return false
     if isreal(a) && isreal(z) && real(a) > 0 && real(z) >= 0
         return real(z) <= real(a) + oftype(real(a), 0.1)
@@ -85,10 +83,11 @@ end
 # Working bits to add to the current BigFloat precision.
 function _incomplete_gamma_guard(a, z)
     p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
+    # The prefactor z^a exp(-z) / Γ(a) cancels terms of size a*log(a).
+    guard = max(24, ndigits(p; base=2) + 12) + max(0, exponent(abs(a) + abs(z) + 1))
     if abs(z) * 15 < p + guard
         # The origin expansion of E_{1-a}(z) and its recurrence lose up to about exp(3|z|).
-        guard += ceil(Int, 4.5 * Float64(abs(z))) + max(0, exponent(abs(a) + abs(z) + 1))
+        guard += ceil(Int, 4.5 * Float64(abs(z)))
         # Near a pole at a = 0, -1, ... the distance to it has fewer correct bits.
         if 2 * real(a) < 1 && !isinteger(a)
             guard += clamp(-exponent(abs(a - round(real(a)))), 0, p)
@@ -237,6 +236,33 @@ _temme_coeffs(::Type{Float32}) = (
     -0.00017875514f0, 3.919263f-5, -2.1854485f-6, -1.8540622f-6,
 )
 
+# For p bits and |z/a - 1| ≤ 1/2, each coefficient gains at least 2.5 bits.
+const _TEMME_COEFFS_BIG = Dict{Int,Vector{BigFloat}}()
+const _TEMME_COEFFS_BIG_LOCK = ReentrantLock()
+function _temme_coeffs(::Type{BigFloat})
+    p = precision(BigFloat)
+    lock(_TEMME_COEFFS_BIG_LOCK) do
+        length(_TEMME_COEFFS_BIG) > 100 && empty!(_TEMME_COEFFS_BIG)
+        get!(() -> setprecision(() -> _temme_coeffs_big(2p ÷ 5 + 10), p + 64), _TEMME_COEFFS_BIG, p)
+    end
+end
+# With λ - 1 = Σ m_k η^k, the coefficients m_k follow from (λ-1) dλ/dη = ηλ. Then divide.
+function _temme_coeffs_big(n::Int)
+    m = ones(BigFloat, n + 1)
+    for k = 2:n+1
+        s = sum((j * m[k+1-j] * m[j] for j = 2:k-1); init=big(0.0))
+        m[k] = (m[k-1] - s) / (k + 1)
+    end
+    f = ones(BigFloat, n + 1)
+    for k = 1:n
+        f[k+1] = -sum(m[j+1] * f[k+1-j] for j = 1:k)
+    end
+    return f[2:end]
+end
+# The smallest a for which the expansion reaches full precision
+_temme_min(::Type{T}) where {T<:Union{Float32,Float64}} = T(12)
+_temme_min(::Type{BigFloat}) = BigFloat(precision(BigFloat))
+
 # Temme's uniform expansion for large a and z near a. With λ = z/a and y = aη²/2,
 #   Q(a,z) = erfc(±sqrt(y))/2 + exp(-y) S(η) / sqrt(2πa), with the sign of η.
 # S comes from the backward recurrence of Gil, Segura & Temme, "Efficient and accurate
@@ -260,39 +286,33 @@ function _gamma_inc_temme(a::T, z::T) where {T}
     return μ >= 0 ? (1 - tail, tail) : (tail, 1 - tail)
 end
 
-function _gamma_lower_series_normalized(
-    a::T, z::T; maxiter::Union{Nothing,Int}=nothing
-) where {T}
+# P(a,z) by its series
+function _gamma_lower_series_normalized(a::T, z::T) where {T}
     if z isa Real && z < 0
         p = _En_safeexpmult(a * log(-z) - loggamma(a), _gamma_lower_negative_sum(a, z))
         return iseven(a) ? p : -p
     end
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
-    term = one(z)
-    total = term
-    stable = 0
-    for n = 1:cap
-        term *= z / (a + n)
-        total += term
-        if _En_converged(term, total, zero(total), tol)
-            stable += 1
-            stable >= 2 && return _ig_scale(a, z, total) / a
-        else
-            stable = 0
-        end
-    end
-    throw(IncompleteGammaConvergenceError(
-        :normalized_lower_incomplete_gamma_series, cap
-    ))
+    return _ig_scale(a, z, _gamma_lower_sum(a, z)) / a
+end
+
+# P and Q for |Re(a)| ≤ 1/2 and small z. With L = a*log(z) - loggamma(1+a) and S the origin
+# sum, P = exp(L) (1 + aS). Writing Q = 1 - P with expm1 keeps it accurate as a → 0.
+function _gamma_inc_origin(a::T, z::T) where {T}
+    L = a * (log(z) - _loggamma1p_ratio(a))
+    as = a * _En_origin_sum(a, z)
+    m = expm1(L)
+    q = -m - (1 + m) * as
+    2 * abs(q) <= 1 && return one(q) - q, q
+    p = exp(L) * (1 + as)
+    return p, one(p) - p
 end
 
 function _gamma_inc_unsafe(a::T, z::T) where {T}
     iszero(z) && return zero(z), one(z)
-    if T <: Union{Float32,Float64} && a >= 12 && a / 2 <= z <= 3 * (a / 2)
+    if T <: Real && a >= _temme_min(T) && a / 2 <= z <= 3 * (a / 2)
         return _gamma_inc_temme(a, z)
     end
+    2 * abs(real(a)) <= 1 && _En_use_origin(1 - a, z) && return _gamma_inc_origin(a, z)
     direct = _gamma_lower_direct(a, z)
     if !direct || 2 * real(a) <= 1
         q = _ig_scale(a, z, _gamma_upper_scaled(a, z))
