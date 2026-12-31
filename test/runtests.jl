@@ -33,6 +33,15 @@ end
     @test_throws DomainError isinf(gamma(-T(Inf)))
 end
 
+@testset "gamma overflow and underflow" begin
+    @test gamma(171.6) ≈ 1.5858969096672565e308
+    @test gamma(1000.0) == Inf
+    @test gamma(-1000.5) === -0.0
+    @test gamma(-1001.5) === 0.0
+    @test gamma(-171.5) ≈ 1.9316265431712e-310
+    @test gamma(-175.5) ≈ 2.1075e-319 rtol=1e-4
+end
+
 x = [0, 1, 2, 3, 8, 15, 20, 30]
 @test SpecialFunctions.gamma.(x) ≈ gamma.(x)
 @inferred gamma(1)

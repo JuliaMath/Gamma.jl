@@ -6,7 +6,7 @@
 Returns the gamma function, ``Γ(x)``, for real `x`.
 
 ```math
-\\Gamma(x) = \\int_x^\\infty e^{-t} t^{x-1} dt \\,
+\\Gamma(x) = \\int_0^\\infty e^{-t} t^{x-1} dt \\,
 ```
 
 External links: [DLMF](https://dlmf.nist.gov/5.2.1), [Wikipedia](https://en.wikipedia.org/wiki/Gamma_function)
@@ -24,6 +24,8 @@ function gamma(_x::Float64)
         s *= x
     end
     if x > 11.5
+        # Γ overflows above 171.7 and underflows below -184.
+        x > 200 && return _x < 0 ? copysign(0.0, s) : Inf
         w = inv(x)
         coefs = (1.0, 
             8.333333333333331800504e-2, 3.472222222230075327854e-3, -2.681327161876304418288e-3, -2.294719747873185405699e-4,
@@ -33,13 +35,10 @@ function gamma(_x::Float64)
         w = evalpoly(w, coefs)
         # avoid overflow
         v = x ^ muladd(0.5, x, -0.25)
-        res = sqrt(2pi) * v * (v / exp(x)) * w
-
-        if _x < 0
-            return π / (res * s)
-        else
-            return res
-        end
+        res = sqrt(2pi) * v * w
+        # Divide in two steps so that subnormal results survive.
+        _x < 0 && return π / (res * s) / (v / exp(x))
+        return res * (v / exp(x))
     end
     P = (
         1.000000000000000000009e0, 8.378004301573126728826e-1, 3.629515436640239168939e-1, 1.113062816019361559013e-1,
