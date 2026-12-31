@@ -7,19 +7,9 @@ Compute the digamma function of `x`, the logarithmic derivative of `gamma(x)`.
 
 External links: [DLMF](https://dlmf.nist.gov/5.2#E2), [Wikipedia](https://en.wikipedia.org/wiki/Digamma_function)
 """
-digamma(x::Union{Integer, Rational}) = digamma(float(x))
-digamma(x::Float64) = _digamma(x)
-digamma(x::Float32) = _digamma(x)
-digamma(x::Float16) = Float16(_digamma(Float32(x)))
-digamma(x::BigFloat) = _digamma(x)
-digamma(z::Complex{Float64}) = _digamma(z)
-digamma(z::Complex{Float32}) = _digamma(z)
-digamma(z::Complex{Float16}) = Complex{Float16}(_digamma(Complex{Float32}(z)))
-digamma(z::Complex{BigFloat}) = _digamma(z)
-function digamma(z::Complex{<:Union{Integer, Rational}})
-    zf = Complex(float.(reim(z))...)
-    return digamma(zf)
-end
+digamma(z::Number) = _digamma(float(z))
+
+_digamma(z::T) where {T<:Union{Float16,ComplexF16}} = T(_digamma(widen(z)))
 
 _cotpi(x::Union{Float32, Float64, BigFloat}) = inv(tanpi(x))
 
@@ -53,19 +43,16 @@ end
     return Complex{T}(ldexp(cospi(x) * s / d, -k), ldexp(-cosh(T(π) * y) * sh / d, -k))
 end
 
-# Float64 implementation
-function _digamma(z::Union{Float64, Complex{Float64}})
-    x = real(z)
-    if x <= 0
-        ψ = -π * _cotpi(z)
+# Reflect to Re(z) > 0, shift up with ψ(z) = ψ(z+1) - 1/z, and use the asymptotic series.
+function _digamma(z::Union{T, Complex{T}}) where T<:Union{Float32, Float64}
+    if real(z) <= 0
+        ψ = -T(π) * _cotpi(z)
         z = 1 - z
-        x = real(z)
     else
         ψ = zero(z)
     end
-    X = 8
-    if x < X
-        n = X - floor(Int, x)
+    if real(z) < digamma_series_min(T)
+        n = digamma_series_min(T) - floor(Int, real(z))
         for ν = 1:n-1
             ψ -= inv(z + ν)
         end
@@ -73,44 +60,23 @@ function _digamma(z::Union{Float64, Complex{Float64}})
         z += n
     end
     t = inv(z)
-    ψ += log(z) - 0.5 * t
+    ψ += log(z) - t / 2
     t *= t
-    return ψ - t * evalpoly(t, (
-        0.08333333333333333, -0.008333333333333333,
-        0.003968253968253968, -0.004166666666666667,
-        0.007575757575757576, -0.021092796092796094,
-        0.08333333333333333, -0.4432598039215686
-    ))
+    return ψ - t * @inline(evalpoly(t, digamma_series(T)))
 end
 
-# Float32 implementation
-function _digamma(z::Union{Float32, Complex{Float32}})
-    x = real(z)
-    if x <= 0f0
-        ψ = -Float32(π) * _cotpi(z)
-        z = one(z) - z
-        x = real(z)
-    else
-        ψ = zero(z)
-    end
-    X = 8f0
-    if x < X
-        n = 8 - floor(Int, x)
-        for ν = 1:n-1
-            ψ -= inv(z + ν)
-        end
-        ψ -= inv(z)
-        z += n
-    end
-    t = inv(z)
-    ψ += log(z) - 0.5f0 * t
-    t *= t
-    return ψ - t * evalpoly(t, (
-        0.083333336f0, -0.008333334f0,
-        0.003968254f0, -0.004166667f0,
-        0.007575758f0, -0.021092797f0
-    ))
-end
+# where the series below reaches full precision
+digamma_series_min(::Type{Float64}) = 8
+digamma_series_min(::Type{Float32}) = 4
+
+# B_2k / 2k
+digamma_series(::Type{Float64}) = (
+    0.08333333333333333, -0.008333333333333333, 0.003968253968253968,
+    -0.004166666666666667, 0.007575757575757576, -0.021092796092796094,
+    0.08333333333333333, -0.4432598039215686,
+)
+digamma_series(::Type{Float32}) =
+    (0.083333336f0, -0.008333334f0, 0.003968254f0, -0.004166667f0, 0.007575758f0)
 
 # BigFloat implementation
 # Following MPFR, cache the integers B[2n] * (2n+1)! and absorb the
