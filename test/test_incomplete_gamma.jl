@@ -336,18 +336,7 @@ end
     end
 
     err = try
-        Gamma.expint(Float16(100), Complex{Float16}(-100, 1))
-        nothing
-    catch caught
-        caught
-    end
-    @test err isa IncompleteGammaConvergenceError
-    @test err.algorithm == :expint_continuation_series
-
-    err = try
-        Gamma._expint_left_halfplane(
-            ComplexF16(1000), ComplexF16(-10, 1), false
-        )
+        Gamma._expint_left_halfplane(complex(NaN), -10.0 + 1im, false)
         nothing
     catch caught
         caught
@@ -357,7 +346,7 @@ end
 
     # Far enough into the left half-plane that the integration path needs over 10^6 steps.
     err = try
-        Gamma.expint(1.0 + 0im, -1e11 + 1im)
+        Gamma.expint(1.0 + 0im, -1e12 + 1im)
         nothing
     catch caught
         caught
@@ -495,5 +484,92 @@ end
         @test sp == 0
         @test q == 1 - p
         @test sq == 1
+    end
+end
+
+# (γ(a,z), Γ(a,z), Γ(a)) from the power series, with enough precision to absorb its cancellation.
+function _series_reference(a, z)
+    setprecision(1024) do
+        a, z = big(a), big(z)
+        complete = isreal(a) ? SpecialFunctions.gamma(real(a)) : gamma(a)
+        term = one(z)
+        total = term / a
+        for k in 1:600
+            term *= -z / k
+            total += term / (a + k)
+        end
+        lower = exp(a * log(z)) * total
+        return lower, complete - lower, complete
+    end
+end
+
+@testset "incomplete gamma with negative a" begin
+    for (a, z) in (
+        (-20.5, 15.0), (-20.5, 4.0), (-20.5, 21.0), (-3.5, 2.0), (-0.5, 1.0), (-59.9, 16.0),
+        (-20.5 + 0im, 15.0 + 0im), (-20.5 + 2im, 12.0 - 9im),
+        (-20.5 + 2im, -12.0 + 9im), (-20.5 - 2im, -1.0 - 3im),
+    )
+        lower, upper, complete = _series_reference(a, z)
+        @test _refmetric(gamma(a, z), upper) < 5e-14
+        @test _refmetric(gamma_lower(a, z), lower) < 5e-14
+        p, q = Gamma.gamma_inc(a, z)
+        @test _refmetric(p, lower / complete) < 5e-14
+        @test _refmetric(q, upper / complete) < 5e-14
+    end
+    _, upper, complete = _series_reference(-20.5f0, 15f0)
+    @test _refmetric(gamma(-20.5f0, 15f0), upper) < 1f-5
+    @test _refmetric(Gamma.gamma_inc(-20.5f0, 15f0)[2], upper / complete) < 1f-5
+    for (a, z) in (
+        (big"-20.5", big"15.0"), (big"-20.5" + 2im, big"-12.0" + 9im),
+        (big"-20.5", big"1.5"), (big"-1e-40", big"2.0"), (big"-3.0" + big"1e-30", big"0.5"),
+    )
+        lower, upper, complete = _series_reference(a, z)
+        p, q = Gamma.gamma_inc(a, z)
+        @test _refmetric(gamma(a, z), upper) < 4eps(BigFloat)
+        @test _refmetric(gamma_lower(a, z), lower) < 4eps(BigFloat)
+        @test _refmetric(p, lower / complete) < 4eps(BigFloat)
+        @test _refmetric(q, upper / complete) < 4eps(BigFloat)
+    end
+end
+
+@testset "fixed-depth continued fraction" begin
+    points = (1.0, 1.5, 2.0, 7.0, 50.0, 0.75 + 1im, -1.0 + 2.5im, 3.0 - 4im, -45.0 - 20im)
+    for ν in (0.0, 0.3, 1.0, 1.3, 4.5, 40.0, 200.0), z in points, T in (Float32, Float64)
+        ν, z = promote(T(ν), z isa Real ? T(z) : Complex{T}(z))
+        @test Gamma._En_fixed_depth(ν, z)
+        reference, _, _ = setprecision(() -> Gamma._En_cf_nogamma(big(ν), big(z)), 160)
+        @test _refmetric(Gamma._En_cf(ν, z), reference) < 6eps(T)
+    end
+end
+
+@testset "expintx far into the left half-plane" begin
+    # exp(z) underflows here, so the continuation has to run on the scaled function.
+    for z in (-750.0 + 1im, -1e4 + 1im)
+        reference = sum((-1)^k * factorial(big(k)) / big(z)^(k + 1) for k in 0:20)
+        @test _refmetric(Gamma.expintx(1.0 + 0im, z), reference) < 5e-15
+    end
+    @test Gamma.expintx(Float16(100), ComplexF16(-100, 1)) ≈ -0.00554 - 0.11588im rtol=2e-3
+end
+
+@testset "expint with negative order" begin
+    reference(ν, z) = setprecision(1024) do
+        ν, z = big(ν), big(z)
+        _series_reference(1 - ν, z)[2] * exp((ν - 1) * log(z))
+    end
+    for (ν, z) in (
+        (-20.5, 4.0), (-50.0, 10.0), (-50.5, 10.0), (-50.5, 51.0), (-50.5, 53.0),
+        (-100.5, 3.1), (-180.0, 2.0), (-5.5, 2.0),
+        (-50.0 + 0im, 10.0 + 0im), (-45.0 + 1im, 5.0 - 15im),
+        (-45.0 + 1im, -5.0 - 14im), (-45.0 + 0im, complex(-5.0, -0.0)),
+    )
+        ref = reference(ν, z)
+        @test _refmetric(Gamma.expint(ν, z), ref) < 3e-13
+        @test _refmetric(Gamma.expintx(ν, z), exp(big(z)) * ref) < 3e-13
+    end
+    @test _refmetric(Gamma.expint(-20.5f0, 4f0), reference(-20.5f0, 4f0)) < 2f-5
+    for (ν, z) in ((big"-50.5", big"10.0"), (big"-45.0" + 1im, big"5.0" - 15im))
+        ref = reference(ν, z)
+        @test _refmetric(Gamma.expint(ν, z), ref) < big"1e-73"
+        @test _refmetric(Gamma.expintx(ν, z), exp(z) * ref) < big"1e-73"
     end
 end

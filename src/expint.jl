@@ -86,36 +86,35 @@ function _expint(ν::Complex{T}, z::Complex{T},
     return _expint_unsafe(ν, z, expscaled)
 end
 
-function _expint_unsafe(ν::T, z::T,
-                        expscaled::Bool) where {T<:AbstractFloat}
-    if abs2(z) < 9
-        positive_integer = isinteger(ν) && ν > 0
-        if !positive_integer || ν <= typemax(Int)
-            result = positive_integer ? _En_expand_origin_posint(ν, z) :
-                                        _En_expand_origin_general(ν, z)
-            return expscaled ? _En_safeexpmult(z, result) : result
-        end
+function _expint_unsafe(ν::T, z::T, expscaled::Bool) where {T}
+    realν = real(ν)
+    # Γ(1-ν) in the origin series overflows for very negative ν.
+    if abs2(z) < 9 && -20 <= realν <= typemax(Int)
+        positive_integer = isreal(ν) && isinteger(realν) && realν > 0
+        result = positive_integer ? _En_expand_origin_posint(realν, z) :
+                                    _En_expand_origin_general(ν, z)
+        return expscaled ? _En_safeexpmult(z, result) : result
     end
-    cf, _, _ = _En_cf_nogamma(ν, z)
+    # Here the continued fraction can converge to a wrong value.
+    realν < 0 && _gamma_lower_direct(1 - ν, z) &&
+        return _expint_from_gamma(ν, z, expscaled)
+    return _expint_from_cf(ν, z, expscaled)
+end
+
+# E_ν(z) away from the origin, by continued fraction. This is also Γ(1-ν,z) z^(ν-1).
+function _expint_from_cf(ν::T, z::T, expscaled::Bool) where {T}
+    T <: Complex && real(z) <= 0 && return _expint_left_halfplane(ν, z, expscaled)
+    cf = _En_cf(ν, z)
     return expscaled ? cf : _En_safeexpmult(-z, cf)
 end
 
-function _expint_unsafe(ν::Complex{T}, z::Complex{T},
-                        expscaled::Bool) where {T<:AbstractFloat}
-    if abs2(z) < 9
-        realν = real(ν)
-        positive_integer = isreal(ν) && isinteger(realν) && realν > 0
-        if !positive_integer || realν <= typemax(Int)
-            result = positive_integer ? _En_expand_origin_posint(realν, z) :
-                                        _En_expand_origin_general(ν, z)
-            return expscaled ? _En_safeexpmult(z, result) : result
-        end
-    end
-    if real(z) > 0
-        cf, _, _ = _En_cf_nogamma(ν, z)
-        return expscaled ? cf : _En_safeexpmult(-z, cf)
-    end
-    return _expint_left_halfplane(ν, z, expscaled)
+# E_ν(z) = z^(ν-1) Γ(1-ν) Q(1-ν,z)
+function _expint_from_gamma(ν::T, z::T, expscaled::Bool) where {T}
+    a = 1 - ν
+    _, q = _gamma_inc(a, z)
+    exponent = loggamma(a) - a * log(z)
+    expscaled && (exponent += z)
+    return _En_safeexpmult(exponent, q)
 end
 
 ####################################
@@ -162,8 +161,9 @@ end
 ## Continued fraction
 ####################################
 
-# Gamma-free continued fraction for E_ν(z):
-# https://functions.wolfram.com/GammaBetaErf/ExpIntegralE/10/0001/
+# Even part of the gamma-free continued fraction for exp(z)*E_ν(z) (DLMF 8.19.17):
+#   1/(z+ν - 1ν/(z+ν+2 - 2(ν+1)/(z+ν+4 - ...)))
+# summed by Steed's method.
 function _En_cf_nogamma(
     ν::T, z::T; maxiter::Union{Nothing,Int}=nothing,
     throw_on_failure::Bool=true
@@ -171,42 +171,59 @@ function _En_cf_nogamma(
     R = typeof(real(z))
     tol = 8 * eps(one(R))
     cap = isnothing(maxiter) ? 50_000 : maxiter
-    B = z + ν
-    Bprev::typeof(B) = z
-    A::typeof(B) = one(B)
-    Aprev::typeof(B) = one(B)
-    previous = Aprev / Bprev
+    b = z + ν
+    D = inv(b)
+    delta = total = D
     stable = 0
 
     for i = 2:cap
-        previous_coefficient = i - 1
-        A, Aprev = z * A + previous_coefficient * Aprev, A
-        B, Bprev = z * B + previous_coefficient * Bprev, B
-        coefficient = ν + previous_coefficient
-        A, Aprev = A + coefficient * Aprev, A
-        B, Bprev = B + coefficient * Bprev, B
-
-        scale = max(abs(A), abs(Aprev), abs(B), abs(Bprev))
-        A /= scale
-        Aprev /= scale
-        B /= scale
-        Bprev /= scale
-
-        current = A / B
-        if i > 4 && _En_converged(
-            current - previous, current, previous, tol
-        )
+        a = -(i - 1) * (ν + (i - 2))
+        b += 2
+        D = inv(b + a * D)
+        delta *= b * D - 1
+        total += delta
+        if _En_converged(delta, total, total, tol)
             stable += 1
-            stable >= 2 && return current, i, true
+            stable >= 2 && return total, i, true
         else
             stable = 0
         end
-        previous = current
     end
 
     throw_on_failure &&
         throw(IncompleteGammaConvergenceError(:expint_continued_fraction, cap))
-    return A / B, cap, false
+    return total, cap, false
+end
+
+# exp(z)*E_ν(z), evaluated backward from a fixed depth where that depth is known.
+_En_cf(ν::T, z::T) where {T} =
+    _En_fixed_depth(ν, z) ? _En_cf_backward(real(ν), z) : _En_cf_nogamma(ν, z)[1]
+
+# The depth is only known for real ν ≥ 0. It falls short for large z near the negative
+# axis, and q overflows for large ν.
+_En_fixed_depth(ν, z) = false
+_En_fixed_depth(ν::T, z::T) where {T<:Union{Float32,Float64,ComplexF32,ComplexF64}} =
+    isreal(ν) && 0 <= real(ν) <= 200 && 1 <= abs(z) <= 50 && 2 * (abs(z) + real(z)) >= 3
+
+# The truncation error falls like exp(-4*real(sqrt(n*z))), and x = 2*real(sqrt(z))^2.
+# Fitted to reach full precision.
+_En_depth(x::Float32) = ceil(28 / x) + 5
+_En_depth(x::Float64) = ceil(124 / x) + 9
+
+function _En_cf_backward(ν::R, z::Union{R,Complex{R}}) where {R<:Union{Float32,Float64}}
+    n = _En_depth(abs(z) + real(z))
+    b0 = z + ν
+    # The tail below level n is about s - n, where s^2 + (b0 + 1/2)s + z/2 + ν = n*z.
+    h = (b0 + R(0.5)) / 2
+    s = sqrt(h * h + n * z - ν - z / 2) - h
+    # q/p is the fraction below the current level. Start small, as both grow quickly.
+    p = floatmin(R) / eps(R) * one(b0)
+    q = (b0 + n + s) * p
+    while n >= 1
+        q, p = muladd(b0 + 2 * (n - 1), q, -n * (ν + (n - 1)) * p), q
+        n -= 1
+    end
+    return p / q
 end
 
 ####################################
@@ -301,9 +318,11 @@ end
 ## Left-half-plane continuation
 ####################################
 
+# Taylor step from start = exp(z0)*E_ν(z0) to exp(z0)*E_ν(z0+delta). The caller
+# multiplies by exp(delta), which is the same for every step.
 function _En_taylor(ν::T, start::T, z0::T, delta::T;
                     maxiter::Union{Nothing,Int}=nothing) where {T}
-    a = exp(z0) * start
+    a = start
     total = a
     delta_prod_fact = -delta
     R = typeof(real(total))
@@ -314,9 +333,9 @@ function _En_taylor(ν::T, start::T, z0::T, delta::T;
     for k = 0:cap
         a = (delta_prod_fact + a * delta * (ν - k - 1) / (k + 1)) / z0
         total += a
-        if _En_converged(a, total, one(total), tol)
+        if _En_converged(a, total, total, tol)
             stable += 1
-            stable >= 2 && return exp(-z0) * total
+            stable >= 2 && return total
         else
             stable = 0
         end
@@ -340,8 +359,8 @@ function _expint_left_halfplane(
     estimate = 2 * s * sqrt(s^2 - real(z))
     imstart = max(imz, estimate)
     z0 = complex(rez, imstart)
-    cf, _, converged = _En_cf_nogamma(ν, z0; maxiter=quick,
-                                      throw_on_failure=false)
+    cf, _, converged = _En_fixed_depth(ν, z0) ? (_En_cf(ν, z0), 0, true) :
+        _En_cf_nogamma(ν, z0; maxiter=quick, throw_on_failure=false)
 
     doublings = 0
     while !converged
@@ -359,32 +378,36 @@ function _expint_left_halfplane(
         return reflect ? conj(result) : result
     end
 
-    start = _En_safeexpmult(-z0, cf)
+    start = cf
     distance = imstart - imz
-    nsteps = ceil(Int, 2 * distance)
+    # The Taylor series has radius |z0|, so keep the steps well below that.
+    nsteps = ceil(Int, abs(z) < 2 ? 2 * distance : distance)
     nsteps > 1_000_000 &&
         throw(IncompleteGammaConvergenceError(:expint_left_halfplane, nsteps))
     delta = (imz - imstart) * im / nsteps
+    expdelta = exp(delta)
     for _ = 1:nsteps
-        start = _En_taylor(ν, start, z0, delta)
+        start = expdelta * _En_taylor(ν, start, z0, delta)
         z0 += delta
     end
 
     result = reflect ? conj(start) : start
+    expscaled || (result = _En_safeexpmult(-original_z, result))
     if iszero(imz)
         x = real(z)
+        shift = expscaled ? x : zero(x)
         upper_lip = !signbit(imag(original_z))
         branchsign = upper_lip ? 1 : -1
         if isreal(ν)
             logabs, sign = logabsgamma(real(ν))
             jump_half = sign * oftype(x, π) *
-                        exp((real(ν) - 1) * log(-x) - logabs)
+                        exp(shift + (real(ν) - 1) * log(-x) - logabs)
             result = real(result) - branchsign * jump_half * im
         elseif !upper_lip
             branchjump = 2 * oftype(x, π) *
-                         exp((ν - 1) * log(-x) - loggamma(ν)) * im
+                         exp(shift + (ν - 1) * log(-x) - loggamma(ν)) * im
             result += branchjump
         end
     end
-    return expscaled ? _En_safeexpmult(original_z, result) : result
+    return result
 end
