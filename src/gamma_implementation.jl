@@ -20,15 +20,13 @@ External links: [DLMF](https://dlmf.nist.gov/5.2.1), [Wikipedia](https://en.wiki
 gamma(x::Number) = _gamma(float(x))
 
 function _gamma(x::T) where {T<:Union{Float32,Float64}}
-    if x <= 0 && (isinteger(x) || isinf(x))
-        iszero(x) && return inv(x)
+    abs(x) < eps(T) / 64 && return inv(x)  # includes 0, and avoids overflow below
+    x < 0 && (isinteger(x) || isinf(x)) &&
         throw(DomainError(x, "NaN result for non-NaN input."))
-    end
-    isnan(x) && return x
     x > gamma_xmax(T) && return T(Inf)
     x < gamma_xmin(T) && return isodd(floor(x)) ? -zero(T) : zero(T)
-    abs(x) < eps(T) / 64 && return inv(x)  # avoids overflow in the correction below
-    abs(x) > gamma_stirling_min(T) && return _gamma_stirling(x)
+    # Float32 overflows before Stirling's series would pay off.
+    T === Float64 && abs(x) > 11.5 && return _gamma_stirling(x)
 
     if x >= T(1.5)
         a, hi, lo = _shift_down(x)
@@ -77,15 +75,21 @@ end
     return p, muladd(lo, y, fma(hi, y, -p))
 end
 
-function _gamma_stirling(x::T) where {T}
+function _gamma_stirling(x::Float64)
     y = abs(x)
-    w = @inline(evalpoly(inv(y), gamma_stirling(T)))
+    w = @inline(evalpoly(inv(y), (
+        1.0, 8.333333333333331800504e-2, 3.472222222230075327854e-3,
+        -2.681327161876304418288e-3, -2.294719747873185405699e-4,
+        7.840334842744753003862e-4, 6.989332260623193171870e-5,
+        -5.950237554056330156018e-4, -2.363848809501759061727e-5,
+        7.147391378143610789273e-4,
+    )))
     # avoid overflow
-    v = y^muladd(T(0.5), y, T(-0.25))
-    res = sqrt(2 * T(π)) * v * w
+    v = y^muladd(0.5, y, -0.25)
+    res = sqrt(2π) * v * w
     x > 0 && return res * (v / exp(y))
     # Divide in two steps so that subnormal results survive.
-    return T(π) / (res * sinpi(x) * y) / (v / exp(y))
+    return π / (res * sinpi(x) * y) / (v / exp(y))
 end
 
 # the largest x with finite Γ(x), and a bound below which Γ(x) rounds to zero
@@ -93,10 +97,6 @@ gamma_xmax(::Type{Float64}) = 171.6243769563027
 gamma_xmax(::Type{Float32}) = 35.040096f0
 gamma_xmin(::Type{Float64}) = -200.0
 gamma_xmin(::Type{Float32}) = -43f0
-
-# Float32 overflows before Stirling's series would pay off.
-gamma_stirling_min(::Type{Float64}) = 11.5
-gamma_stirling_min(::Type{Float32}) = Inf32
 
 # (Γ(2+a) - 1)/a, fitted at Chebyshev nodes to MPFR values and then rounded
 gamma_poly(::Type{Float64}) = (
@@ -111,12 +111,6 @@ gamma_poly(::Type{Float32}) = (
     0.42278433f0, 0.41184026f0, 0.08157696f0, 0.074253134f0, -0.00026901314f0,
     0.011095396f0, -0.0028237717f0, 0.0024076295f0, -0.001069021f0,
 )
-
-gamma_stirling(::Type{T}) where {T} = T.((
-    1.0, 8.333333333333331800504e-2, 3.472222222230075327854e-3, -2.681327161876304418288e-3,
-    -2.294719747873185405699e-4, 7.840334842744753003862e-4, 6.989332260623193171870e-5,
-    -5.950237554056330156018e-4, -2.363848809501759061727e-5, 7.147391378143610789273e-4,
-))
 
 _gamma(x::Float16) = Float16(_gamma(Float32(x)))
 
