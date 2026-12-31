@@ -60,7 +60,7 @@ function _expint(ν::T, z::T, expscaled::Bool) where {T}
     elseif iszero(ν)
         return expscaled ? inv(z) : exp(-z) / z
     end
-    return _with_guard_bits((ν, z) -> _expint_unsafe(ν, z, expscaled), ν, z, 1 - ν)
+    return _evaluate((ν, z) -> _expint_unsafe(ν, z, expscaled), ν, z, 1 - ν)
 end
 
 _is_real_inf(z) = real(z) == Inf && isfinite(imag(z))

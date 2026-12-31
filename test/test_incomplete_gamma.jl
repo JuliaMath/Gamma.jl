@@ -739,8 +739,13 @@ end
         @test abs(p - pref) <= rtol * abs(pref) + floatmin()
         @test abs(q - qref) <= rtol * abs(qref) + floatmin()
     end
-    # The real methods use Temme's expansion here. The complex ones run out of terms.
-    @test_broken Gamma.gamma_inc(1e8 + 0im, 1e8 + 0im)[1] ≈ Gamma.gamma_inc(1e8, 1e8)[1]
+end
+
+@testset "complex arguments on the positive real axis" begin
+    @test Gamma.gamma_inc(1e8 + 0im, 1e8 + 0im) === ComplexF64.(Gamma.gamma_inc(1e8, 1e8))
+    for f in (Gamma.gamma, Gamma.gamma_lower, Gamma.expint, Gamma.expintx), a in (-2.5, 0.3, 20.0), z in (0.4, 21.0)
+        @test f(complex(a), complex(z)) === complex(f(a, z))
+    end
 end
 
 @testset "Float32 methods stay in Float32" begin

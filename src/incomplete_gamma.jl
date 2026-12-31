@@ -56,10 +56,7 @@ function _gamma_lower_direct(a::T, z::T) where {T}
     z isa Real && z < 0 && return true
     abs(imag(a)) > 2 && _En_use_gamma_series(1 - a, z) && return true
     real(a) < 0 && return false
-    if isreal(a) && isreal(z) && real(a) > 0 && real(z) >= 0
-        return real(z) <= real(a) + oftype(real(a), 0.1)
-    end
-    return abs(z) < abs(a) + 1
+    return T <: Real ? z <= a + T(0.1) : abs(z) < abs(a) + 1
 end
 
 # Working bits to add to the current BigFloat precision.
@@ -80,7 +77,17 @@ end
 
 _round_big(t::Tuple) = map(_round_big, t)
 
-# Evaluate f(x, z), with guard bits for BigFloat. a is the first argument of Γ(a,z).
+# Evaluate f(x, z). a is the first argument of Γ(a,z). Everything is real on the positive
+# real axis, and the real methods handle more cases there.
+function _evaluate(f::F, x::T, z::T, a) where {F,T}
+    if T <: Complex && isreal(x) && isreal(z) && real(z) > 0
+        value = _with_guard_bits(f, real(x), real(z), real(a))
+        return value isa Tuple ? T.(value) : T(value)
+    end
+    return _with_guard_bits(f, x, z, a)
+end
+
+# Evaluate f(x, z), with guard bits for BigFloat.
 _with_guard_bits(f::F, x::T, z::T, a) where {F,T} = f(x, z)
 function _with_guard_bits(
     f::F, x::T, z::T, a
@@ -158,7 +165,7 @@ function _gamma(a::T, z::T) where {T}
     if !(isfinite(a) && isfinite(z))
         return isfinite(a) && _is_real_inf(z) ? zero(z) : T(NaN)
     end
-    return _with_guard_bits(_gamma_upper_unsafe, a, z, a)
+    return _evaluate(_gamma_upper_unsafe, a, z, a)
 end
 
 _gamma_lower(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
@@ -169,7 +176,7 @@ function _gamma_lower(a::T, z::T) where {T}
     if !(isfinite(a) && isfinite(z))
         return isfinite(a) && _is_real_inf(z) ? gamma(a) : T(NaN)
     end
-    return _with_guard_bits(_gamma_lower_unsafe, a, z, a)
+    return _evaluate(_gamma_lower_unsafe, a, z, a)
 end
 
 ####################################
@@ -311,5 +318,5 @@ function _gamma_inc(a::T, z::T) where {T}
         _is_real_inf(a) && isfinite(z) && return zero(z), one(z)
         return T(NaN), T(NaN)
     end
-    return _with_guard_bits(_gamma_inc_unsafe, a, z, a)
+    return _evaluate(_gamma_inc_unsafe, a, z, a)
 end
