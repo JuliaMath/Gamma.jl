@@ -113,6 +113,24 @@ _loggamma_near_2_coeffs(::Type{Float32}) = (
 # The polynomial is for real a. In this disc it also holds for complex a.
 _in_near_disc(a) = 25 * abs2(a) < 1
 
+# loggamma(1+a)/a = (1+a) loggamma(2+a)/(a(1+a)) - log1p(a)/a, for real |a| ≤ 1/2 or
+# complex a in the disc above. The last term is 2atanh(s)/a with s = a/(2+a). Its leading 1
+# is split off, because the two terms partly cancel.
+@inline function _loggamma_near_1_ratio(a)
+    T = real(typeof(a))
+    s = @inline(a / (2 + a))  # calling the complex method can be slow
+    u = s * s
+    d = muladd((1 - s) * u, @inline(evalpoly(u, _atanh_coeffs(T))), -s)
+    return muladd(1 + a, @inline(evalpoly(a, _loggamma_near_2_coeffs(T))), -1) - d
+end
+# (atanh(s)/s - 1)/s^2 in s^2, for |s| ≤ 1/3
+_atanh_coeffs(::Type{Float64}) = (
+    0.3333333333333333, 0.20000000000007292, 0.1428571428355438, 0.11111111358713932,
+    0.09090894718066429, 0.07692785032479312, 0.06657072104827468, 0.06000536404795356,
+    0.04400369243072337, 0.08082022805971766,
+)
+_atanh_coeffs(::Type{Float32}) = (0.3333332f0, 0.2000378f0, 0.1411831f0, 0.1342575f0)
+
 function _loggamma_unsafe_pos(x::T) where T<:Union{Float32,Float64}
     return x < 7 ? _loggamma_shifted(x)[1] :
         _loggamma_stirling(x, _real_stirling_coeffs(T))

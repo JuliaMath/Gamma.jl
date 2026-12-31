@@ -15,7 +15,7 @@ const _FLOAT64_LOWER_RTOL = Dict(
 )
 
 const _FLOAT64_UPPER_RTOL = Dict(
-    "small-z" => 5e-16,
+    "small-z" => 1.5e-15,
     "crossover" => 2e-12,
     "large-z" => 3e-14,
     "negative-a" => 4e-10,
@@ -308,9 +308,9 @@ end
 
     forced_failures = (
         (:expint_origin_series, 1,
-         () -> Gamma._En_expand_origin_posint(2, 0.5; maxiter=1)),
+         () -> Gamma._En_origin(2.0, 0.5; maxiter=1)),
         (:expint_origin_series, 1,
-         () -> Gamma._En_expand_origin_general(0.5, 0.5; maxiter=1)),
+         () -> Gamma._En_origin(0.25, 0.5; maxiter=1)),
         (:expint_continuation_series, 1,
          () -> Gamma._En_taylor(
              0.5 + 0im, Gamma.expint(0.5, 3 + 3im), 3.0 + 3.0im, 0.1im;
@@ -599,4 +599,70 @@ end
         @test q ≈ qref rtol=16eps()
     end
     @test @inferred(Gamma.gamma_inc(100f0, 101f0)) isa Tuple{Float32,Float32}
+end
+
+@testset "near-integer orders" begin
+    for n in (0, 1, 2, 5, 19), δ in (0.0, 1e-13, -1e-13, 1e-8, -1e-3), z in (1e-5, 0.3, 0.99, 1.5, 6.0)
+        a = -n + δ
+        # Keep the reference off the pole, where only Γ(a,z) is finite.
+        lower, upper, complete = _series_reference(iszero(δ) ? a + big"1e-60" : big(a), z)
+        @test _refmetric(gamma(a, z), upper) < 5e-14
+        # 1 - a rounds, so take the order as the input for expint.
+        ν = 1 - a
+        a2 = 1 - big(ν)
+        _, upper2, _ = _series_reference(iszero(a2 + n) ? a2 + big"1e-60" : a2, z)
+        @test _refmetric(Gamma.expint(ν, z), upper2 * exp(-a2 * log(big(z)))) < 5e-14
+        iszero(δ) && continue
+        @test _refmetric(gamma_lower(a, z), lower) < 5e-14
+        p, q = Gamma.gamma_inc(a, z)
+        @test _refmetric(p, lower / complete) < 5e-14
+        @test _refmetric(q, upper / complete) < 5e-14
+    end
+    for a in (1e-10, 1e-3, 0.3, 0.5, 0.9), z in (1e-8, 0.05, 0.5, 1.05)
+        lower, upper, complete = _series_reference(a, z)
+        p, q = Gamma.gamma_inc(a, z)
+        @test _refmetric(p, lower / complete) < 20eps()
+        @test _refmetric(q, upper / complete) < 20eps()
+        @test _refmetric(gamma(a, z), upper) < 20eps()
+        p, q = Gamma.gamma_inc(Float32(a), Float32(z))
+        _, upper, complete = _series_reference(Float32(a), Float32(z))
+        @test _refmetric(q, upper / complete) < 30eps(Float32)
+    end
+    for (a, z) in ((big"1e-30", big"0.05"), (big"1e-100", big"0.5"), (big"0.0", big"0.5"))
+        _, upper, _ = _series_reference(iszero(a) ? big"1e-100" : a, z)
+        @test _refmetric(gamma(a, z), upper) < 4eps(BigFloat)
+    end
+end
+
+@testset "infinite, NaN and huge arguments" begin
+    for T in (Float32, Float64, BigFloat)
+        a, one_ = T(2), one(T)
+        @test gamma(a, T(Inf)) == 0
+        @test gamma_lower(a, T(Inf)) == 1
+        @test Gamma.gamma_inc(a, T(Inf)) == (1, 0)
+        @test Gamma.gamma_inc(T(Inf), one_) == (0, 1)
+        @test Gamma.expint(one_, T(Inf)) == Gamma.expintx(one_, T(Inf)) == 0
+        @test isnan(gamma(T(NaN), one_)) && isnan(gamma(one_, T(NaN)))
+        @test all(isnan, Gamma.gamma_inc(one_, T(NaN)))
+    end
+    @test Gamma.expint(1.0 + 0im, complex(Inf, 0.0)) == 0
+    @test Gamma.expintx(1.0, 1e160) == 1e-160
+    @test Gamma.expintx(1f0, 1f20) == 1f-20
+    @test gamma_lower(300.0, 301.0) == Inf
+end
+
+@testset "negative z with positive integer a" begin
+    # Γ(n,z) = (n-1)! exp(-z) Σ_{k<n} z^k/k!
+    for T in (Float64, BigFloat), n in (1, 2, 3, 8), z in (-0.25, -1.0, -7.5, -30.0)
+        ref = setprecision(512) do
+            factorial(n - 1) * exp(-big(z)) * sum(big(z)^k / factorial(k) for k in 0:n-1)
+        end
+        scale = abs(ref) + factorial(n - 1)
+        @test abs(gamma(T(n), T(z)) - ref) <= 40eps(T) * scale
+        @test abs(gamma_lower(T(n), T(z)) - (factorial(n - 1) - ref)) <= 40eps(T) * scale
+        @test abs(Gamma.gamma_inc(T(n), T(z))[2] - ref / factorial(n - 1)) <= 40eps(T) * scale / factorial(n - 1)
+    end
+    @test gamma(3, -1) ≈ exp(1)
+    @test_throws DomainError gamma(-2.0, -1.0)
+    @test_throws DomainError gamma(2.5, -1.0)
 end

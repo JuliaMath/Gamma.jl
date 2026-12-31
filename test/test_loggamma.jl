@@ -512,3 +512,13 @@ end
         @test abs(loggamma(z) - ref) <= 30eps(T) * abs(ref)
     end
 end
+
+@testset "loggamma(1+a)/a" begin
+    for T in (Float32, Float64)
+        @test Gamma._loggamma_near_1_ratio(zero(T)) == -T(MathConstants.eulergamma)
+        for a in range(T(-0.5), T(0.5); length=1000)
+            ref = loggamma(1 + big(a)) / big(a)
+            @test abs(Gamma._loggamma_near_1_ratio(a) - ref) <= 4eps(T) * abs(ref)
+        end
+    end
+end

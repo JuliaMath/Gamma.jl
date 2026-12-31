@@ -47,6 +47,10 @@ end
 
 function _gamma_lower_series(a::T, z::T;
                              maxiter::Union{Nothing,Int}=nothing) where {T}
+    if z isa Real && z < 0
+        lower = _En_safeexpmult(a * log(-z), _gamma_lower_negative_sum(a, z))
+        return iseven(a) ? lower : -lower
+    end
     R = typeof(real(z))
     tol = 8 * eps(one(R))
     cap = isnothing(maxiter) ? 50_000 : maxiter
@@ -67,62 +71,88 @@ function _gamma_lower_series(a::T, z::T;
     throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, cap))
 end
 
-# Γ(a,z) = z^a E_{1-a}(z)
-_gamma_upper_cf(a::T, z::T) where {T} =
-    _En_safeexpmult(a * log(z) - z, _expint_from_cf(1 - a, z, true))
-
+# Whether to compute γ(a,z) by its series rather than from Γ(a,z). For Re(a) < 0 the
+# series cancels, while Γ(a,z) is accurate everywhere.
 function _gamma_lower_direct(a::T, z::T) where {T}
+    z isa Real && z < 0 && return true
+    real(a) < 0 && return false
     if isreal(a) && isreal(z) && real(a) > 0 && real(z) >= 0
         return real(z) <= real(a) + oftype(real(a), 0.1)
     end
-    real(a) < 0 && abs(z) >= _gamma_upper_cf_min(real(T)) && return false
     return abs(z) < abs(a) + 1
 end
-
-# For Re(a) < 0 the lower series cancels badly as |z| grows. The continued fraction for
-# E_{1-a} does not, but it converges slowly for small |z|. Below 2 the series still has
-# about 12 digits in Float64.
-_gamma_upper_cf_min(::Type{T}) where {T<:AbstractFloat} = T(2)
-# BigFloat makes up for the cancellation with guard bits, so this is about speed only.
-_gamma_upper_cf_min(::Type{BigFloat}) = BigFloat(precision(BigFloat) / 15)
 
 # Working bits to add to the current BigFloat precision.
 function _incomplete_gamma_guard(a, z)
     p = precision(BigFloat)
     guard = max(24, ndigits(p; base=2) + 12)
-    if real(a) < 0 && abs(z) * 15 < p + guard
-        # Relative to Γ(a,z), the series terms reach about exp(2|z|), and the poles of
-        # Γ(a) and γ(a,z) at a = 0, -1, ... cancel.
-        guard += ceil(Int, 2.9 * Float64(abs(z))) + exponent(abs(a) + abs(z) + 1)
-        isinteger(a) || (guard -= min(0, exponent(abs(a - round(real(a))))))
+    if abs(z) * 15 < p + guard
+        # The origin expansion of E_{1-a}(z) and its recurrence lose up to about exp(3|z|).
+        guard += ceil(Int, 4.5 * Float64(abs(z))) + max(0, exponent(abs(a) + abs(z) + 1))
+        # Near a pole at a = 0, -1, ... the distance to it has fewer correct bits.
+        if 2 * real(a) < 1 && !isinteger(a)
+            guard += clamp(-exponent(abs(a - round(real(a)))), 0, p)
+        end
     end
     return guard
 end
 
-function _gamma_upper_unsafe(a::T, z::T) where {T}
-    at_pole = isinteger(a) && real(a) <= 0
-    if !at_pole && _gamma_lower_direct(a, z)
-        lower = _gamma_lower_series(a, z)
-        return gamma(a) - lower
+_round_big(t::Tuple) = map(_round_big, t)
+
+# Evaluate f(x, z), with guard bits for BigFloat. a is the first argument of Γ(a,z).
+_with_guard_bits(f::F, x::T, z::T, a) where {F,T} = f(x, z)
+function _with_guard_bits(
+    f::F, x::T, z::T, a
+) where {F,T<:Union{BigFloat,Complex{BigFloat}}}
+    p = precision(BigFloat)
+    return setprecision(p + _incomplete_gamma_guard(a, z)) do
+        value = f(_round_big(x), _round_big(z))
+        setprecision(() -> _round_big(value), p)
     end
-    return _gamma_upper_cf(a, z)
+end
+
+function _gamma_upper_unsafe(a::T, z::T) where {T}
+    iszero(z) && return gamma(a)
+    # Γ(a) - γ(a,z) cancels near the poles at a = 0, -1, ...
+    if 2 * real(a) > 1 && _gamma_lower_direct(a, z)
+        return gamma(a) - _gamma_lower_series(a, z)
+    end
+    return _En_safeexpmult(a * log(z) - z, _gamma_upper_scaled(a, z))
+end
+
+# exp(z) z^-a Γ(a,z) = exp(z) E_{1-a}(z)
+function _gamma_upper_scaled(a::T, z::T) where {T}
+    if 2 * real(a) <= 1 && _En_use_origin(1 - a, z)
+        return _En_safeexpmult(z, _En_origin(1 - a, z))
+    end
+    return _expint_from_cf(1 - a, z, true)
 end
 
 function _gamma_lower_unsafe(a::T, z::T) where {T}
-    if _gamma_lower_direct(a, z)
-        return _gamma_lower_series(a, z)
-    end
+    _gamma_lower_direct(a, z) && return _gamma_lower_series(a, z)
     complete = gamma(a)
-    upper = _gamma_upper_cf(a, z)
-    return complete - upper
+    return isinf(complete) ? complete : complete - _gamma_upper_unsafe(a, z)
+end
+
+# γ(a,z) z^-a for z < 0 and integer a > 0, where every term is positive
+function _gamma_lower_negative_sum(a::T, z::T) where {T<:Real}
+    power = one(z)
+    total = inv(a)
+    for k = 1:50_000
+        power *= -z / k
+        term = power / (a + k)
+        total += term
+        term <= eps(T) * total && return total
+    end
+    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, 50_000))
 end
 
 ####################################
-## Domain checks and working precision
+## Domain checks
 ####################################
 
 function _check_incomplete_gamma_domain(a, z; pole_at_a::Bool)
-    z isa Real && z < 0 && !isinteger(a) &&
+    z isa Real && z < 0 && !(isinteger(a) && a > 0) &&
         throw(DomainError(
             z,
             "a negative real z has a complex principal value; pass complex(z)",
@@ -132,20 +162,6 @@ function _check_incomplete_gamma_domain(a, z; pole_at_a::Bool)
             throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
         iszero(z) &&
             throw(DomainError(z, "the incomplete gamma is singular at z = 0"))
-    end
-end
-
-_round_big(t::Tuple) = map(_round_big, t)
-
-# Evaluate f(a, z), with guard bits for BigFloat.
-_incomplete_gamma_eval(f::F, a::T, z::T) where {F,T} = f(a, z)
-function _incomplete_gamma_eval(
-    f::F, a::T, z::T
-) where {F,T<:Union{BigFloat,Complex{BigFloat}}}
-    p = precision(BigFloat)
-    return setprecision(p + _incomplete_gamma_guard(a, z)) do
-        value = f(_round_big(a), _round_big(z))
-        setprecision(() -> _round_big(value), p)
     end
 end
 
@@ -160,7 +176,10 @@ _gamma(a::ComplexF16, z::ComplexF16) =
 
 function _gamma(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=false)
-    return _incomplete_gamma_eval(_gamma_upper_unsafe, a, z)
+    if !(isfinite(a) && isfinite(z))
+        return isfinite(a) && _is_real_inf(z) ? zero(z) : T(NaN)
+    end
+    return _with_guard_bits(_gamma_upper_unsafe, a, z, a)
 end
 
 _gamma_lower(a::Float16, z::Float16) =
@@ -170,7 +189,10 @@ _gamma_lower(a::ComplexF16, z::ComplexF16) =
 
 function _gamma_lower(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=true)
-    return _incomplete_gamma_eval(_gamma_lower_unsafe, a, z)
+    if !(isfinite(a) && isfinite(z))
+        return isfinite(a) && _is_real_inf(z) ? gamma(a) : T(NaN)
+    end
+    return _with_guard_bits(_gamma_lower_unsafe, a, z, a)
 end
 
 ####################################
@@ -238,58 +260,13 @@ function _gamma_inc_temme(a::T, z::T) where {T}
     return μ >= 0 ? (1 - tail, tail) : (tail, 1 - tail)
 end
 
-# Adapted from SpecialFunctions.jl 2.8.0 (MIT license).
-function _gamma_inc_taylor_x(a::Float64, x::Float64)
-    l = 3.0
-    c = x
-    total = x / (a + 3.0)
-    tol = 15e-15 / (a + 1.0)
-    while true
-        l += 1.0
-        c *= -x / l
-        term = c / (a + l)
-        total += term
-        abs(term) <= tol && break
-    end
-
-    correction =
-        a * x * ((total / 6.0 - 0.5 / (a + 2.0)) * x + 1.0 / (a + 1.0))
-    exponent = a * log(x)
-
-    h = if a < 0.1
-        top = evalpoly(a, (
-            0.577215664901533, -0.409078193005776, -0.230975380857675,
-            0.0597275330452234, 0.007669681649490,
-            -0.00514889771323592, 0.000589597428611429,
-        ))
-        bottom = evalpoly(a, (
-            1.0, 0.427569613095214, 0.158451672430138,
-            0.0261132021441447, 0.00423244297896961,
-        ))
-        a * top / bottom
-    else
-        inv(gamma(a + 1.0)) - 1.0
-    end
-    inverse_gamma = 1.0 + h
-
-    if (x < 0.25 && exponent > -0.13394) || a < x / 2.59
-        power_minus_one = expm1(exponent)
-        power = 1.0 + power_minus_one
-        q = max(
-            (power * correction - power_minus_one) * inverse_gamma - h,
-            0.0,
-        )
-        return 1.0 - q, q
-    end
-
-    p = exp(exponent) * inverse_gamma * (1.0 - correction)
-    return p, 1.0 - p
-end
-
 function _gamma_lower_series_normalized(
     a::T, z::T; maxiter::Union{Nothing,Int}=nothing
 ) where {T}
-    iszero(z) && return zero(z)
+    if z isa Real && z < 0
+        p = _En_safeexpmult(a * log(-z) - loggamma(a), _gamma_lower_negative_sum(a, z))
+        return iseven(a) ? p : -p
+    end
     R = typeof(real(z))
     tol = 8 * eps(one(R))
     cap = isnothing(maxiter) ? 50_000 : maxiter
@@ -312,16 +289,18 @@ function _gamma_lower_series_normalized(
 end
 
 function _gamma_inc_unsafe(a::T, z::T) where {T}
-    if T === Float64 && 0 < a < 1 && 0 < z < 1.1
-        return _gamma_inc_taylor_x(a, z)
-    elseif T <: Union{Float32,Float64} && a >= 12 && a / 2 <= z <= 3 * (a / 2)
+    iszero(z) && return zero(z), one(z)
+    if T <: Union{Float32,Float64} && a >= 12 && a / 2 <= z <= 3 * (a / 2)
         return _gamma_inc_temme(a, z)
-    elseif _gamma_lower_direct(a, z)
-        p = _gamma_lower_series_normalized(a, z)
-        return p, one(p) - p
     end
-    q = _ig_scale(a, z, _expint_from_cf(1 - a, z, true))
-    return one(q) - q, q
+    direct = _gamma_lower_direct(a, z)
+    if !direct || 2 * real(a) <= 1
+        q = _ig_scale(a, z, _gamma_upper_scaled(a, z))
+        # For small a, either of p and q can be the small one.
+        (!direct || 2 * abs(q) <= 1) && return one(q) - q, q
+    end
+    p = _gamma_lower_series_normalized(a, z)
+    return p, one(p) - p
 end
 
 function _gamma_inc(a::Float16, z::Float16)
@@ -336,5 +315,10 @@ end
 
 function _gamma_inc(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=true)
-    return _incomplete_gamma_eval(_gamma_inc_unsafe, a, z)
+    if !(isfinite(a) && isfinite(z))
+        isfinite(a) && _is_real_inf(z) && return one(z), zero(z)
+        _is_real_inf(a) && isfinite(z) && return zero(z), one(z)
+        return T(NaN), T(NaN)
+    end
+    return _with_guard_bits(_gamma_inc_unsafe, a, z, a)
 end
