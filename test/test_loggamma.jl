@@ -504,3 +504,11 @@ end
         @test s == sgn
     end
 end
+
+@testset "complex loggamma near its zeros at 1 and 2" begin
+    for T in (Float32, Float64), c in (1, 2), r in (1e-6, 0.03, 0.1, 0.15, 0.19), θ in 0.1:0.3:6.2
+        z = Complex{T}(c + r * cos(θ), r * sin(θ))
+        ref = loggamma(Complex{BigFloat}(z))
+        @test abs(loggamma(z) - ref) <= 30eps(T) * abs(ref)
+    end
+end
