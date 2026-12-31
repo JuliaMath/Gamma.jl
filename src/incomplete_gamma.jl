@@ -123,16 +123,16 @@ function _gamma_lower_unsafe(a::T, z::T) where {T}
 end
 
 # γ(a,z) z^-a for z < 0 and integer a > 0, where every term is positive
-function _gamma_lower_negative_sum(a::T, z::T) where {T<:Real}
+function _gamma_lower_negative_sum(a::T, z::T; maxiter::Int=50_000) where {T<:Real}
     power = one(z)
     total = inv(a)
-    for k = 1:50_000
+    for k = 1:maxiter
         power *= -z / k
         term = power / (a + k)
         total += term
         term <= eps(T) * total && return total
     end
-    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, 50_000))
+    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
 end
 
 ####################################

@@ -316,6 +316,8 @@ end
          )),
         (:lower_incomplete_gamma_series, 1,
          () -> Gamma._gamma_lower_sum(0.5, 0.5; maxiter=1)),
+        (:lower_incomplete_gamma_series, 1,
+         () -> Gamma._gamma_lower_negative_sum(2.0, -0.5; maxiter=1)),
     )
     for (algorithm, iterations, f) in forced_failures
         err = try
@@ -739,6 +741,13 @@ end
         @test abs(p - pref) <= rtol * abs(pref) + floatmin()
         @test abs(q - qref) <= rtol * abs(qref) + floatmin()
     end
+end
+
+@testset "complex gamma(a, z) near overflow" begin
+    # z^a exp(-z) overflows here, but the result does not.
+    a, z = 171.5 + 0.5im, 180.0 + 1.0im
+    @test abs(exp(a * log(z) - z)) == Inf
+    @test Gamma.gamma(a, z) ≈ ComplexF64(Gamma.gamma(big(a), big(z))) rtol=1e-12
 end
 
 @testset "complex arguments on the positive real axis" begin
