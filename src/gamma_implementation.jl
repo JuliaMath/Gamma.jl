@@ -139,7 +139,7 @@ end
 _round_big(x::BigFloat) = BigFloat(x)
 _round_big(z::Complex{BigFloat}) = Complex(BigFloat(real(z)), BigFloat(imag(z)))
 
-function gamma(x::BigFloat)
+function _gamma(x::BigFloat)
     if x == -Inf || (x < 0 && isinteger(x))
         throw(DomainError(x, "NaN result for non-NaN input."))
     end
