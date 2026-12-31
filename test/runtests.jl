@@ -33,6 +33,48 @@ end
     @test_throws DomainError isinf(gamma(-T(Inf)))
 end
 
+@testset "gamma overflow and underflow" begin
+    @test gamma(171.6) ≈ 1.5858969096672565e308
+    @test gamma(1000.0) == Inf
+    @test gamma(-1000.5) === -0.0
+    @test gamma(-1001.5) === 0.0
+    @test gamma(-171.5) ≈ 1.9316265431712e-310
+    @test gamma(-175.5) ≈ 2.1075e-319 rtol=1e-4
+end
+
+@testset "gamma(::Float32)" begin
+    # Float64 gamma is accurate enough to be the reference.
+    xs = Iterators.flatten((range(1f-3, 35.04f0; length=20_001), range(-41.99f0, -1f-3; length=20_001)))
+    @test all(xs) do x
+        isinteger(x) && return true
+        ref = SpecialFunctions.gamma(Float64(x))
+        abs(gamma(x) - ref) <= 1.01 * eps(Float32(ref))
+    end
+    @test gamma(35.040096f0) < Inf32
+    @test gamma(nextfloat(35.040096f0)) == gamma(Inf32) == Inf32
+    @test gamma(0f0) == Inf32 && gamma(-0f0) == -Inf32
+    @test gamma(1f-45) == Inf32
+    @test gamma(-1f-30) == -1f30
+    @test gamma(-41.7f0) === 0f0
+    @test gamma(-42.5f0) === -0f0
+    @test isnan(gamma(NaN32))
+    @test_throws DomainError gamma(-2f0)
+    @test_throws DomainError gamma(-Inf32)
+end
+
+@testset "gamma(::Float64) and conversions" begin
+    for x in Iterators.flatten((range(1e-3, 11.5; length=3001), range(-11.499, -1e-3; length=3001)))
+        isinteger(x) && continue
+        ref = SpecialFunctions.gamma(big(x))
+        @test abs(gamma(x) - ref) <= 1.1 * eps(Float64(abs(ref)))
+    end
+    @test gamma(171.6243769563027) < Inf
+    @test gamma(nextfloat(171.6243769563027)) == Inf
+    @test gamma(5//2) === gamma(2.5)
+    @test gamma(π) === gamma(Float64(π))
+    @test gamma(3 + 0im) === 2.0 + 0.0im
+end
+
 x = [0, 1, 2, 3, 8, 15, 20, 30]
 @test SpecialFunctions.gamma.(x) ≈ gamma.(x)
 @inferred gamma(1)
