@@ -79,31 +79,27 @@ function _digamma(z::Union{T, Complex{T}}) where T<:Union{Float32, Float64}
     else
         ψ = zero(z)
     end
-    if real(z) < digamma_series_min(T)
-        n = digamma_series_min(T) - floor(Int, real(z))
-        for ν = 1:n-1
-            ψ -= inv(z + ν)
-        end
-        ψ -= inv(z)
-        z += n
+    while real(z) < _digamma_series_min(T)
+        ψ -= @inline inv(z)  # calling the complex method can be slow
+        z += 1
     end
     t = inv(z)
     ψ += log(z) - t / 2
     t *= t
-    return ψ - t * @inline(evalpoly(t, digamma_series(T)))
+    return ψ - t * @inline(evalpoly(t, _digamma_series(T)))
 end
 
 # where the series below reaches full precision
-digamma_series_min(::Type{Float64}) = 8
-digamma_series_min(::Type{Float32}) = 4
+_digamma_series_min(::Type{Float64}) = 8
+_digamma_series_min(::Type{Float32}) = 4
 
 # B_2k / 2k
-digamma_series(::Type{Float64}) = (
+_digamma_series(::Type{Float64}) = (
     0.08333333333333333, -0.008333333333333333, 0.003968253968253968,
     -0.004166666666666667, 0.007575757575757576, -0.021092796092796094,
     0.08333333333333333, -0.4432598039215686,
 )
-digamma_series(::Type{Float32}) =
+_digamma_series(::Type{Float32}) =
     (0.083333336f0, -0.008333334f0, 0.003968254f0, -0.004166667f0, 0.007575758f0)
 
 # BigFloat implementation
