@@ -7,25 +7,14 @@
 
 Compute the unnormalised upper incomplete gamma function `Γ(a,z)`.
 """
-gamma(a::T, z::T) where {T<:AbstractFloat} = _gamma(a, z)
-gamma(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} = _gamma(a, z)
-function gamma(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma(a, z)
-end
+gamma(a::Number, z::Number) = _gamma(promote(float(a), float(z))...)
 
 """
     gamma_lower(a, z)
 
 Compute the unnormalised lower incomplete gamma function `γ(a,z)`.
 """
-gamma_lower(a::T, z::T) where {T<:AbstractFloat} = _gamma_lower(a, z)
-gamma_lower(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _gamma_lower(a, z)
-function gamma_lower(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma_lower(a, z)
-end
+gamma_lower(a::Number, z::Number) = _gamma_lower(promote(float(a), float(z))...)
 
 """
     gamma_inc(a, z)
@@ -33,31 +22,24 @@ end
 Return the regularised lower and upper incomplete gamma functions `(P, Q)`,
 with `P + Q = 1`.
 """
-gamma_inc(a::T, z::T) where {T<:AbstractFloat} = _gamma_inc(a, z)
-gamma_inc(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _gamma_inc(a, z)
-function gamma_inc(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma_inc(a, z)
-end
+gamma_inc(a::Number, z::Number) = _gamma_inc(promote(float(a), float(z))...)
 
 ####################################
 ## Shared numerical methods
 ####################################
 
 # Σ_{n≥0} z^n / ((a+1)...(a+n)), so that γ(a,z) = z^a exp(-z) / a times this
-function _gamma_lower_sum(a::T, z::T; maxiter::Union{Nothing,Int}=nothing) where {T}
+function _gamma_lower_sum(a::T, z::T; maxiter::Int=50_000) where {T}
     tol = 8 * eps(real(T))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
     term = total = one(z)
     stable = 0
-    for n = 1:cap
+    for n = 1:maxiter
         term *= z / (a + n)
         total += term
         stable = _En_converged(term, total, total, tol) ? stable + 1 : 0
         stable >= 2 && return total
     end
-    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, cap))
+    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
 end
 
 function _gamma_lower_series(a::T, z::T) where {T}
@@ -104,10 +86,10 @@ function _with_guard_bits(
     f::F, x::T, z::T, a
 ) where {F,T<:Union{BigFloat,Complex{BigFloat}}}
     p = precision(BigFloat)
-    return setprecision(p + _incomplete_gamma_guard(a, z)) do
-        value = f(_round_big(x), _round_big(z))
-        setprecision(() -> _round_big(value), p)
+    value = setprecision(p + _incomplete_gamma_guard(a, z)) do
+        f(_round_big(x), _round_big(z))
     end
+    return _round_big(value)
 end
 
 function _gamma_upper_unsafe(a::T, z::T) where {T}
@@ -168,10 +150,8 @@ end
 ## Upper and lower incomplete gamma
 ####################################
 
-_gamma(a::Float16, z::Float16) =
-    Float16(_gamma(Float32(a), Float32(z)))
-_gamma(a::ComplexF16, z::ComplexF16) =
-    ComplexF16(_gamma(ComplexF32(a), ComplexF32(z)))
+_gamma(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T(_gamma(widen(a), widen(z)))
 
 function _gamma(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=false)
@@ -181,10 +161,8 @@ function _gamma(a::T, z::T) where {T}
     return _with_guard_bits(_gamma_upper_unsafe, a, z, a)
 end
 
-_gamma_lower(a::Float16, z::Float16) =
-    Float16(_gamma_lower(Float32(a), Float32(z)))
-_gamma_lower(a::ComplexF16, z::ComplexF16) =
-    ComplexF16(_gamma_lower(ComplexF32(a), ComplexF32(z)))
+_gamma_lower(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T(_gamma_lower(widen(a), widen(z)))
 
 function _gamma_lower(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=true)
@@ -323,15 +301,8 @@ function _gamma_inc_unsafe(a::T, z::T) where {T}
     return p, one(p) - p
 end
 
-function _gamma_inc(a::Float16, z::Float16)
-    p, q = _gamma_inc(Float32(a), Float32(z))
-    return Float16(p), Float16(q)
-end
-
-function _gamma_inc(a::ComplexF16, z::ComplexF16)
-    p, q = _gamma_inc(ComplexF32(a), ComplexF32(z))
-    return ComplexF16(p), ComplexF16(q)
-end
+_gamma_inc(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T.(_gamma_inc(widen(a), widen(z)))
 
 function _gamma_inc(a::T, z::T) where {T}
     _check_incomplete_gamma_domain(a, z; pole_at_a=true)

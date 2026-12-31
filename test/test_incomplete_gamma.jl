@@ -308,9 +308,7 @@ end
 
     forced_failures = (
         (:expint_origin_series, 1,
-         () -> Gamma._En_origin(2.0, 0.5; maxiter=1)),
-        (:expint_origin_series, 1,
-         () -> Gamma._En_origin(0.25, 0.5; maxiter=1)),
+         () -> Gamma._En_origin_sum_loop(0.5, 0.5; maxiter=1)),
         (:expint_continuation_series, 1,
          () -> Gamma._En_taylor(
              0.5 + 0im, Gamma.expint(0.5, 3 + 3im), 3.0 + 3.0im, 0.1im;
@@ -712,4 +710,56 @@ end
         @test abs(p - p2) <= 4eps(BigFloat) * p2
         @test abs(q - q2) <= 4eps(BigFloat) * q2
     end
+end
+
+@testset "complex gamma_inc for large a" begin
+    # P(a,z) = z^a exp(-z) / Γ(a+1) Σ z^n / ((a+1)...(a+n)). The terms cancel heavily for
+    # complex arguments, so this needs far more bits than the result has.
+    function reference(a, z)
+        setprecision(3000) do
+            a, z = Complex{BigFloat}(a), Complex{BigFloat}(z)
+            term = total = one(z)
+            n = 0
+            while abs(term) > abs(total) * big(2.0)^-2900 || n < abs(z) - real(a)
+                n += 1
+                term *= z / (a + n)
+                total += term
+            end
+            p = exp(a * log(z) - z - loggamma(a + 1)) * total
+            p, 1 - p
+        end
+    end
+    for r in (30.0, 100.0, 1000.0), φ in (0.0, 0.1, 0.8, -1.4), ρ in (0.5, 0.95, 1.0, 1.05, 1.6)
+        a = r * cis(φ)
+        z = a * ρ * cis(0.05)
+        p, q = Gamma.gamma_inc(a, z)
+        pref, qref = reference(a, z)
+        # The exponent has terms of size |a| log|a|.
+        rtol = 4 * eps() * r * log(r)
+        @test abs(p - pref) <= rtol * abs(pref) + floatmin()
+        @test abs(q - qref) <= rtol * abs(qref) + floatmin()
+    end
+    # The real methods use Temme's expansion here. The complex ones run out of terms.
+    @test_broken Gamma.gamma_inc(1e8 + 0im, 1e8 + 0im)[1] ≈ Gamma.gamma_inc(1e8, 1e8)[1]
+end
+
+@testset "Float32 methods stay in Float32" begin
+    # Float64 is slow or missing on GPUs. A stray Float64 constant would widen these.
+    a, z = 0.3f0, 0.4f0
+    for c in (Gamma.gamma_poly, Gamma._loggamma_near_2_coeffs, Gamma._digamma_series,
+              Gamma._digamma_near_root_coeffs, Gamma._origin_coeffs)
+        @test all(x -> x isa Float32, c(Float32))
+    end
+    @test Gamma._shift_up(a, 1f0) isa NTuple{3,Float32}
+    @test Gamma._shift_down(5f0) isa NTuple{3,Float32}
+    @test Gamma._digamma_near_root(1.4f0) isa Float32
+    @test Gamma._loggamma_near_1_ratio(a) isa Float32
+    @test Gamma._En_origin_sum(a, z) isa Float32
+    @test Gamma._En_origin(a, z) isa Float32
+    @test Gamma._En_cf(2.5f0, 3f0) isa Float32
+    @test Gamma._gamma_inc_origin(a, z) isa NTuple{2,Float32}
+    @test Gamma._gamma_inc_temme(20f0, 21f0) isa NTuple{2,Float32}
+    @test Gamma._gamma_lower_sum(a, z) isa Float32
+    @test Gamma._ig_scale(a, z, 1f0) isa Float32
+    @test Gamma._expint_left_halfplane(1.5f0 + 0f0im, -3f0 + 1f0im, true) isa ComplexF32
 end
