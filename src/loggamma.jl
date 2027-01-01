@@ -1,6 +1,6 @@
 # Pure Julia loggamma and logabsgamma implementations
 # Partly adapted from SpecialFunctions.jl (MIT license)
-# using Stirling asymptotic series, Taylor series at z=1 and z=2,
+# using Stirling asymptotic series, a polynomial near z=1 and z=2,
 # reflection formula, and shift recurrence.
 # See: D. E. G. Hare, "Computing the principal branch of log-Gamma,"
 # J. Algorithms 25, pp. 221-236 (1997)
@@ -48,44 +48,6 @@ function _real_stirling_coeffs(::Type{Float32})
     return (0.083333336f0, -0.0027776447f0, 0.0007760338f0)
 end
 
-# Taylor series around 1 and 2
-function _taylor1(::Type{Float64})
-    return (
-        -5.7721566490153286060651188e-01, 8.2246703342411321823620794e-01,
-        -4.0068563438653142846657956e-01, 2.705808084277845478790009e-01,
-        -2.0738555102867398526627303e-01, 1.6955717699740818995241986e-01,
-        -1.4404989676884611811997107e-01, 1.2550966952474304242233559e-01,
-        -1.1133426586956469049087244e-01, 1.000994575127818085337147e-01,
-        -9.0954017145829042232609344e-02, 8.3353840546109004024886499e-02,
-        -7.6932516411352191472827157e-02, 7.1432946295361336059232779e-02,
-        -6.6668705882420468032903454e-02
-    )
-end
-function _taylor1(::Type{Float32})
-    return (
-        -0.5772157f0, 0.822467f0, -0.40068564f0, 0.2705808f0,
-        -0.20738555f0, 0.16955718f0, -0.1440499f0, 0.12550966f0,
-        -0.111334264f0, 0.10009946f0
-    )
-end
-
-function _taylor2(::Type{Float64})
-    return (
-        4.2278433509846713939348812e-01, 3.2246703342411321823620794e-01,
-        -6.7352301053198095133246196e-02, 2.0580808427784547879000897e-02,
-        -7.3855510286739852662729527e-03, 2.8905103307415232857531201e-03,
-        -1.1927539117032609771139825e-03, 5.0966952474304242233558822e-04,
-        -2.2315475845357937976132853e-04, 9.9457512781808533714662972e-05,
-        -4.4926236738133141700224489e-05, 2.0507212775670691553131246e-05
-    )
-end
-function _taylor2(::Type{Float32})
-    return (
-        0.42278433f0, 0.32246703f0, -0.0673523f0, 0.020580808f0,
-        -0.007385551f0, 0.0028905103f0, -0.0011927539f0, 0.00050966954f0
-    )
-end
-
 # Typed constant getters
 _half_log2pi(::Type{Float64}) = 0.9189385332046728
 _half_log2pi(::Type{Float32}) = 0.9189385f0
@@ -94,22 +56,8 @@ _logpi(::Type{Float64}) = 1.1447298858494002
 _logpi(::Type{Float32}) = 1.1447299f0
 
 # Generic loggamma entry points
-loggamma(x::Union{Float32, Float64}) = _loggamma(x)
-loggamma(x::Float16) = Float16(_loggamma(Float32(x)))
-loggamma(x::Union{Integer, Rational}) = loggamma(float(x))
-loggamma(z::Complex{<:Union{Float32, Float64}}) = _loggamma(z)
-loggamma(z::Complex{Float16}) = Complex{Float16}(_loggamma(Complex{Float32}(z)))
-function loggamma(z::Complex{<:Union{Integer, Rational}})
-    zf = Complex(float.(reim(z))...)
-    return _loggamma(zf)
-end
-function loggamma(x::BigFloat)
-    y, sgn = _logabsgamma(x)
-    sgn < 0 && !iszero(x) &&
-        throw(DomainError(x, "`gamma(x)` must be non-negative"))
-    return y
-end
-loggamma(z::Complex{BigFloat}) = _loggamma(z)
+loggamma(z::Number) = _loggamma(float(z))
+_loggamma(z::T) where {T<:Union{Float16,ComplexF16}} = T(_loggamma(widen(z)))
 
 """
     logfactorial(x)
@@ -132,63 +80,81 @@ end
 
 Returns a tuple `(log(abs(Γ(x))), sign(Γ(x)))` for real `x`.
 """
-logabsgamma(x::Float32) = _logabsgamma(x)
 logabsgamma(x::Real) = _logabsgamma(float(x))
 function logabsgamma(x::Float16)
     y, s = _logabsgamma(Float32(x))
     return Float16(y), s
 end
 
-function _loggamma_stirling_real(x)
+function _loggamma_stirling(x, coeffs)
     T = typeof(real(x))
     tinv = inv(x)
     w = tinv * tinv
-    tail = tinv * evalpoly(w, _real_stirling_coeffs(T))
+    tail = tinv * evalpoly(w, coeffs)
     return muladd(x - one(T)/2, log(x), _half_log2pi(T) - x + tail)
 end
 
-# Generic unsafe-positive loggamma
+# Coefficients of loggamma(2+a)/(a*(1+a)) for |a| ≤ 1/2. Dividing out the zeros at
+# a = -1 and a = 0 keeps the relative accuracy near them.
+_loggamma_near_2_coeffs(::Type{Float64}) = (
+    0.42278433509846713, -0.10031730167435392, 0.03296500062115359, -0.012384192193370211,
+    0.0049986411649353725, -0.002108130834069472, 0.0009153769125087831,
+    -0.00040570739285611585, 0.0001825528383907226, -8.309522146915126e-5,
+    3.816660593339992e-5, -1.7660586231652296e-5, 8.23747667463625e-6,
+    -3.854622136251583e-6, 1.749054030806819e-6, -8.247688082905913e-7,
+    5.236568534841362e-7, -2.489029529650396e-7,
+)
+_loggamma_near_2_coeffs(::Type{Float32}) = (
+    0.42278433f0, -0.1003173f0, 0.032965794f0, -0.012384553f0, 0.004982936f0,
+    -0.0021009708f0, 0.0010136577f0, -0.0004504985f0,
+)
+@inline _loggamma_near_2(a) =
+    a * (1 + a) * @inline(evalpoly(a, _loggamma_near_2_coeffs(real(typeof(a)))))
+# The polynomial is for real a. In this disc it also holds for complex a.
+_in_near_disc(a) = 25 * abs2(a) < 1
+
 function _loggamma_unsafe_pos(x::T) where T<:Union{Float32,Float64}
-    # Use Taylor expansions near x=1 and x=2
-    if abs(x - 1) < 0.1
-        w = x - one(T)
-        return w * evalpoly(w, _taylor1(T))
-    elseif abs(x - 2) < 0.1
-        w = x - 2
-        return w * evalpoly(w, _taylor2(T))
-    elseif x < 7
-        n = 7 - floor(Int, x)
-        z = x
-        prod = one(x)
-        for i in 0:n-1
-            prod *= z + i
-        end
-        return _loggamma_stirling_real(z + n) - log(prod)
-    else
-        return _loggamma_stirling_real(x)
-    end
+    return x < 7 ? _loggamma_shifted(x)[1] :
+        _loggamma_stirling(x, _real_stirling_coeffs(T))
 end
 
-# logabsgamma without safety checks (used to avoid double checks)
+# log|Γ(x)| from loggamma(2+a) and the shift product that gamma uses, and a number with
+# the sign of Γ(x)
+@inline function _loggamma_shifted(x::T) where {T}
+    if x >= T(1.5)
+        x < T(2.5) && return _loggamma_near_2(x - 2), one(T)
+        a, hi, lo = _shift_down(x)
+        return log(hi) + (lo / hi + _loggamma_near_2(a)), hi
+    end
+    a, hi, lo = _shift_up(x, one(T))
+    return (_loggamma_near_2(a) - lo / hi) - log(abs(hi)), hi
+end
+
+# logabsgamma for negative non-integer x
 function _logabsgamma_unsafe_sub0(x::T) where T<:Union{Float32,Float64}
-    s = sinpi(x)
-    sgn = signbit(s) ? -1 : 1
-    return _logpi(T) - log(abs(s)) - _loggamma_unsafe_pos(T(1) - x), sgn
+    if x > -T(11.5)
+        y, s = _loggamma_shifted(x)
+    else
+        # Faster here, and it cancels only within about 1e-8 of an integer.
+        s = sinpi(x)
+        y = _logpi(T) - log(abs(s)) - _loggamma_unsafe_pos(T(1) - x)
+    end
+    return y, signbit(s) ? -1 : 1
 end
 
 function _logabsgamma(x::T) where T<:Union{Float32,Float64}
     if isnan(x)
         return x, 1
+    elseif isinf(x)
+        return (x > 0 ? x : T(NaN)), 1
     elseif x > zero(x)
         return _loggamma_unsafe_pos(x), 1
     elseif iszero(x)
         return T(Inf), Int(sign(1 / x))
-    else
-        s = sinpi(x)
-        iszero(s) && return T(Inf), 1
-        sgn = signbit(s) ? -1 : 1
-        return _logpi(T) - log(abs(s)) - _loggamma_unsafe_pos(T(1) - x), sgn
+    elseif isinteger(x)
+        return T(Inf), 1
     end
+    return _logabsgamma_unsafe_sub0(x)
 end
 
 """
@@ -202,36 +168,16 @@ but may differ from `log(gamma(x))` by an integer multiple of ``2\\pi i``.
 
 External links: [DLMF](https://dlmf.nist.gov/5.4), [Wikipedia](https://en.wikipedia.org/wiki/Gamma_function#The_log-gamma_function)
 """
-function _loggamma(x::T) where T<:Union{Float32,Float64}
-    if isnan(x)
-        return x
-    elseif isinf(x)
-        return (x > 0 ? T(Inf) : T(NaN))
-    elseif x ≤ 0
-        if iszero(x)
-            return T(Inf)
-        elseif isinteger(x)
-            return T(Inf)
-        else
-            y, sgn = _logabsgamma_unsafe_sub0(x)
-            sgn < 0 && throw(DomainError(x, "`gamma(x)` must be non-negative"))
-            return y
-        end
-    end
-    return _loggamma_unsafe_pos(x)
+function _loggamma(x::Union{Float32,Float64,BigFloat})
+    y, sgn = _logabsgamma(x)
+    sgn < 0 && !iszero(x) &&
+        throw(DomainError(x, "`gamma(x)` must be non-negative"))
+    return y
 end
 
 ####################################
 ## Complex{Float64} / Complex{Float32} loggamma implementation
 ####################################
-
-function _loggamma_stirling(x)
-    T = typeof(real(x))
-    tinv = inv(x)
-    w = tinv * tinv
-    tail = tinv * evalpoly(w, _stirling_coeffs(T))
-    return muladd(x - one(T)/2, log(x), -x + _half_log2pi(T) + tail)
-end
 
 function _loggamma(z::Complex{T}) where T<:Union{Float32,Float64}
     x, y = reim(z)
@@ -245,41 +191,44 @@ function _loggamma(z::Complex{T}) where T<:Union{Float32,Float64}
         else
             return Complex{T}(T(NaN), T(NaN))
         end
-    elseif x > 7 || yabs > 7
-        return _loggamma_stirling(z)
-    elseif x < 0.1
+    elseif x < T(0.1) && yabs <= 7
         if iszero(x) && iszero(y)
             imagpart = signbit(x) ? copysign(T(π), -y) : -y
             return Complex{T}(T(Inf), imagpart)
         end
         return Complex(_logpi(T), copysign(2T(pi), y) * floor((one(T)/2) * x + one(T)/4)) -
-            log(sinpi(z)) - _loggamma(Complex{T}(1 - x, -y))
-    elseif abs(x - 1) + yabs < 0.1
-        w = Complex{T}(x - one(T), y)
-        return w * evalpoly(w, _taylor1(T))
-    elseif abs(x - 2) + yabs < 0.1
-        w = Complex{T}(x - 2, y)
-        return w * evalpoly(w, _taylor2(T))
-    else
-        shiftprod = Complex{T}(x, yabs)
-        xshift = x + one(T)
-        sb = false
-        signflips = 0
-        while xshift ≤ 7
-            shiftprod *= Complex{T}(xshift, yabs)
-            sbp = signbit(imag(shiftprod))
-            signflips += sbp & (sbp != sb)
-            sb = sbp
-            xshift += one(T)
-        end
-        shift = log(shiftprod)
-        if signbit(y)
-            shift = Complex(real(shift), signflips * -2T(pi) - imag(shift))
-        else
-            shift = Complex(real(shift), imag(shift) + signflips * 2T(pi))
-        end
-        return _loggamma_stirling(Complex{T}(xshift, y)) - shift
+            log(sinpi(z)) - _loggamma_no_reflect(Complex{T}(1 - x, -y))
     end
+    return _loggamma_no_reflect(z)
+end
+
+# For finite z with Re(z) ≥ 0.1 or |Im(z)| > 7. This is separate because GPU compilers do
+# not support recursion.
+function _loggamma_no_reflect(z::Complex{T}) where T<:Union{Float32,Float64}
+    x, y = reim(z)
+    yabs = abs(y)
+
+    if x > 7 || yabs > 7
+        return _loggamma_stirling(z, _stirling_coeffs(T))
+    elseif _in_near_disc(z - 1)
+        return _loggamma_near_2(z - 1) - log1p(z - 1)
+    elseif _in_near_disc(z - 2)
+        return _loggamma_near_2(z - 2)
+    end
+
+    # Im(z) ≥ 0 by symmetry. The argument of the product only grows, so count its wraps.
+    w = Complex{T}(x, yabs)
+    prod = w
+    w += 1
+    wraps = 0
+    while real(w) <= 7
+        next = prod * w
+        wraps += signbit(imag(next)) & !signbit(imag(prod))
+        prod = next
+        w += 1
+    end
+    result = _loggamma_stirling(w, _stirling_coeffs(T)) - log(prod) - Complex{T}(0, 2T(π) * wraps)
+    return signbit(y) ? conj(result) : result
 end
 
 ####################################
