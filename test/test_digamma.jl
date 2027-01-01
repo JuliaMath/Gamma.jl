@@ -340,3 +340,17 @@ end
         end
     end
 end
+
+@testset "BigFloat digamma near its positive root" begin
+    x = big"1.4616321449683623412626595423257213284681962040064463512959884"
+    ref = setprecision(() -> SpecialFunctions.digamma(BigFloat(x)), 900)
+    @test abs(digamma(x) - ref) <= 4eps(BigFloat) * abs(ref)
+end
+
+@testset "BigFloat digamma very close to 1" begin
+    # This takes minutes if the working precision grows with -log2(y).
+    y = ldexp(big"1.0", -100000)
+    z = digamma(complex(big"1.0", y))
+    @test real(z) ≈ -big(MathConstants.eulergamma)
+    @test imag(z) ≈ y * big(π)^2 / 6
+end

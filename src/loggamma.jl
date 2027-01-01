@@ -104,18 +104,10 @@ function loggamma(z::Complex{<:Union{Integer, Rational}})
     return _loggamma(zf)
 end
 function loggamma(x::BigFloat)
-    if isnan(x)
-        return x
-    elseif isinf(x)
-        return x > 0 ? x : BigFloat(NaN)
-    elseif x <= 0
-        iszero(x) && return BigFloat(Inf)
-        isinteger(x) && return BigFloat(Inf)  # negative integer pole
-        y, sgn = _logabsgamma(x)
-        sgn < 0 && throw(DomainError(x, "`gamma(x)` must be non-negative"))
-        return y
-    end
-    return _bigfloat_guarded(_logabsgamma_real_bigfloat, x)
+    y, sgn = _logabsgamma(x)
+    sgn < 0 && !iszero(x) &&
+        throw(DomainError(x, "`gamma(x)` must be non-negative"))
+    return y
 end
 loggamma(z::Complex{BigFloat}) = _loggamma(z)
 
@@ -295,13 +287,15 @@ end
 ####################################
 # Adapted from SpecialFunctions.jl (MIT license)
 # Uses Stirling series with the Bernoulli numbers cached in digamma.jl,
-# reflection formula, upward recurrence, and branch correction via Float64 oracle.
+# reflection formula and upward recurrence.
 
 const _STIRLING_COEFFS_BIG = Dict{Tuple{Int,Int},Vector{BigFloat}}()
 const _STIRLING_COEFFS_BIG_LOCK = ReentrantLock()
 
 function _stirling_coeffs(::Type{BigFloat}, n::Integer)
     lock(_STIRLING_COEFFS_BIG_LOCK) do
+        # The working precision depends on the argument, so keep the cache bounded.
+        length(_STIRLING_COEFFS_BIG) > 100 && empty!(_STIRLING_COEFFS_BIG)
         get!(_STIRLING_COEFFS_BIG, (precision(BigFloat), n)) do
             c = Vector{BigFloat}(undef, n)
             f = big(6)  # (2k+1)!
@@ -312,6 +306,13 @@ function _stirling_coeffs(::Type{BigFloat}, n::Integer)
             return c
         end
     end
+end
+
+# N terms of the Stirling series
+function _loggamma_stirling_big(z, N)
+    w = inv(z)
+    tail = w * evalpoly(w * w, _stirling_coeffs(BigFloat, N))
+    return tail + (z - 0.5) * log(z) - z + log(2 * big(π)) / 2
 end
 
 function _loggamma_complex_bigfloat(z::Complex{BigFloat})
@@ -332,30 +333,33 @@ function _loggamma_complex_bigfloat(z::Complex{BigFloat})
         end
     end
 
-    # reflection formula
-    if x < 0.5
-        val = log(bigpi) - log(sinpi(z)) - _loggamma_complex_bigfloat(1 - z)
-        return _loggamma_branchcorrect(val, z)
+    # reflection formula on the principal branch (Hare 1997). For |y| ≥ p the Stirling
+    # series is accurate without it, and sinpi(z) could overflow.
+    p = precision(BigFloat)
+    if x < 0.5 && abs(y) < p
+        branch = copysign(2 * bigpi, y) * floor(x / 2 + 0.25)
+        return Complex(log(bigpi), branch) - log(sinpi(z)) - _loggamma_complex_bigfloat(1 - z)
     end
 
     # upward recurrence: shift z into the Stirling region
-    p = precision(BigFloat)
-    r = abs(z) < p ? Int(ceil(p - abs(z))) : 0
+    r = abs(z) < p ? ceil(Int, p - abs(z)) : 0
     zr = z + r
 
     # Stirling series: the first omitted term is about (2N/(2πe|zr|))^(2N) and
     # |zr| ≥ p/√2 after the shift, so N = p/12 keeps the truncation below 2^-p
     N = max(10, p ÷ 12)
-    w = inv(zr)
-    lg = w * evalpoly(w * w, _stirling_coeffs(BigFloat, N)) + (zr - 0.5) * log(zr) - zr + log(2 * bigpi) / 2
+    lg = _loggamma_stirling_big(zr, N)
 
-    # undo upward shift via log of product
+    # undo upward shift via log of product, whose argument is known mod 2π
     if r > 0
-        prodarg = prod(z + (i - 1) for i in 1:r)
-        lg -= log(prodarg)
+        logprod = log(prod(z + (i - 1) for i in 1:r))
+        xf, yf = Float64(x), Float64(y)
+        arg = sum(atan(yf, xf + (i - 1)) for i in 1:r)
+        k = round((arg - Float64(imag(logprod))) / 2π)
+        lg -= logprod + Complex(zero(x), 2 * bigpi * k)
     end
 
-    return _loggamma_branchcorrect(lg, z)
+    return lg
 end
 
 function _logabsgamma_real_bigfloat(x::BigFloat)
@@ -369,13 +373,11 @@ function _logabsgamma_real_bigfloat(x::BigFloat)
 
     # upward recurrence: shift x into the Stirling region
     p = precision(BigFloat)
-    r = x < p / 4 ? Int(ceil(p / 4 - x)) : 0
+    r = x < p / 4 ? ceil(Int, p / 4 - x) : 0
     xr = x + r
 
     # Stirling series
-    N = max(10, p ÷ 7)
-    w = inv(xr)
-    lg = w * evalpoly(w * w, _stirling_coeffs(BigFloat, N)) + (xr - 0.5) * log(xr) - xr + log(2 * bigpi) / 2
+    lg = _loggamma_stirling_big(xr, max(10, p ÷ 7))
 
     # undo upward shift via log of product
     if r > 0
@@ -385,49 +387,40 @@ function _logabsgamma_real_bigfloat(x::BigFloat)
     return lg
 end
 
-# Branch correction: offset by multiples of 2πi to match the Float64 branch
-function _loggamma_branchcorrect(val::Complex{BigFloat}, z::Complex{BigFloat})
-    zf = _loggamma_oracle64_point(z)
-    val_f = _loggamma(zf)
-    isfinite(val_f) || return val  # |z| beyond Float64: no shift or reflection was applied
-    imv = imag(val)
-    k = round(Int, (Float64(imv) - imag(val_f)) / (2π))
-    return Complex{BigFloat}(real(val), imv - 2 * big(π) * k)
+# The kernels above have no guard bits. These wrappers add them and round the result.
+# The shift-and-undo in the kernels cancels terms of size about p*log(p), so the guard
+# grows with the precision.
+_guard_bits() = 16 + 2 * ndigits(precision(BigFloat); base=2)
+
+function _bigfloat_guarded(f, x, extra=0)
+    return _round_big(setprecision(() -> f(x), precision(BigFloat) + _guard_bits() + extra))
 end
 
-# Map a BigFloat complex point to Float64 for branch-cut determination
-function _loggamma_oracle64_point(z::Complex{BigFloat})
-    xr = Float64(real(z))
-    xi = Float64(imag(z))
-    n = round(xr)
-    if n ≤ 0 && isapprox(xr, n; atol=eps(Float64)) && abs(xi) ≤ 2eps(Float64)
-        xr = real(z) > n ? nextfloat(xr) : prevfloat(xr)
+# For functions with zeros: repeat with more bits while the result is too small for the guard.
+function _bigfloat_guarded_relative(f, x)
+    p, base = precision(BigFloat), _guard_bits()
+    guard = base
+    while true
+        y = setprecision(() -> f(x), p + guard)
+        small = isfinite(y) && !iszero(y) ? -exponent(abs(y)) : 0
+        small <= guard - base ÷ 2 && return _round_big(y)
+        guard = base + small
     end
-    return Complex{Float64}(xr, xi)
 end
 
-# Evaluate with guard precision and round back to the caller's precision.
-# The shift-and-undo in the Stirling evaluation cancels terms of size about
-# p*log(p), so the guard grows with the precision. Near the zeros of loggamma
-# at 1 and 2 the result itself is small, so the guard also grows with
-# -exponent(x - 1) or -exponent(x - 2).
-function _bigfloat_guarded(f, x)
-    p0 = precision(BigFloat)
-    guard = 16 + 2 * ndigits(p0; base=2)
-    d = min(abs(x - 1), abs(x - 2))
-    0 < d < 0.5 && (guard -= exponent(d))
-    setprecision(p0 + guard) do
-        y = f(x)
-        setprecision(p0) do
-            return y isa Complex ? Complex{BigFloat}(BigFloat(real(y)), BigFloat(imag(y))) : BigFloat(y)
-        end
+# loggamma(n + d) = digamma(n) d + O(d^2) for n = 1, 2, which is enough for tiny d.
+function _loggamma_guarded(f, x)
+    n = real(x) < 1.5 ? 1 : 2
+    if 0 < abs(x - n) < ldexp(one(BigFloat), -precision(BigFloat) - 8)
+        return _bigfloat_guarded(x -> (n - 1 - big(MathConstants.eulergamma)) * (x - n), x)
     end
+    return _bigfloat_guarded_relative(f, x)
 end
 
 # Complex{BigFloat} entry point
 function _loggamma(z::Complex{BigFloat})
     iszero(imag(z)) && real(z) > 0 && return Complex(loggamma(real(z)))
-    return _bigfloat_guarded(_loggamma_complex_bigfloat, z)
+    return _loggamma_guarded(_loggamma_complex_bigfloat, z)
 end
 
 function _logabsgamma(x::BigFloat)
@@ -436,12 +429,11 @@ function _logabsgamma(x::BigFloat)
     elseif isinf(x)
         return x > 0 ? (x, 1) : (BigFloat(NaN), 1)
     elseif x > 0
-        return _bigfloat_guarded(_logabsgamma_real_bigfloat, x), 1
+        return _loggamma_guarded(_logabsgamma_real_bigfloat, x), 1
     elseif iszero(x)
         return BigFloat(Inf), Int(sign(1 / x))
     end
 
     isinteger(x) && return BigFloat(Inf), 1
-    # Γ(x) < 0 on (-1, 0), > 0 on (-2, -1), and so on
-    return _bigfloat_guarded(_logabsgamma_real_bigfloat, x), (isodd(floor(-x)) ? 1 : -1)
+    return _bigfloat_guarded_relative(_logabsgamma_real_bigfloat, x), _gamma_sign(x)
 end

@@ -71,6 +71,8 @@ end
     @test gamma(171.6243769563027) < Inf
     @test gamma(nextfloat(171.6243769563027)) == Inf
     @test gamma(5//2) === gamma(2.5)
+    @test gamma(big(5)//2) == gamma(big(2.5))
+    @test gamma(complex(big(5)//2)) == gamma(big(2.5))
     @test gamma(π) === gamma(Float64(π))
     @test gamma(3 + 0im) === 2.0 + 0.0im
 end
