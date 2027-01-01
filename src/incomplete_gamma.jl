@@ -42,13 +42,19 @@ function _gamma_lower_sum(a::T, z::T; maxiter::Int=50_000) where {T}
     throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
 end
 
-function _gamma_lower_series(a::T, z::T) where {T}
-    if z isa Real && z < 0
-        lower = _En_safeexpmult(a * log(-z), _gamma_lower_negative_sum(a, z))
-        return iseven(a) ? lower : -lower
-    end
-    return _En_safeexpmult(a * log(z) - z, _gamma_lower_sum(a, z) / a)
+# exp(z) |z|^-a γ(a,z) for real z < 0 and integer a > 0, and exp(z) z^-a γ(a,z) otherwise
+function _gamma_lower_scaled(a::T, z::T) where {T}
+    z isa Real && z < 0 || return _gamma_lower_sum(a, z) / a
+    # The sum alternates here, but the terms only cancel once they grow, at |z| > a.
+    scaled = -z <= a ? _gamma_lower_sum(a, z) / a : _gamma_lower_negative_sum(a, z)
+    return isodd(a) ? -scaled : scaled
 end
+
+_gamma_lower_series(a::T, z::T) where {T} =
+    _En_safeexpmult(a * _log_or_logabs(z) - z, _gamma_lower_scaled(a, z))
+
+_log_or_logabs(z::Real) = log(abs(z))
+_log_or_logabs(z::Complex) = log(z)
 
 # Whether to compute γ(a,z) by its series rather than from Γ(a,z). For Re(a) < 0 the
 # series cancels unless Im(a) is large, while Γ(a,z) is accurate everywhere.
@@ -103,7 +109,9 @@ function _gamma_upper_unsafe(a::T, z::T) where {T}
     iszero(z) && return gamma(a)
     # Γ(a) - γ(a,z) cancels near the poles at a = 0, -1, ...
     if 2 * real(a) > 1 && _gamma_lower_direct(a, z)
-        return gamma(a) - _gamma_lower_series(a, z)
+        complete = gamma(a)
+        isfinite(complete) && return complete - _gamma_lower_series(a, z)
+        return _En_safeexpmult(loggamma(a), _gamma_inc_unsafe(a, z)[2])
     end
     return _En_safeexpmult(a * log(z) - z, _gamma_upper_scaled(a, z))
 end
@@ -122,15 +130,16 @@ function _gamma_lower_unsafe(a::T, z::T) where {T}
     return isinf(complete) ? complete : complete - _gamma_upper_unsafe(a, z)
 end
 
-# γ(a,z) z^-a for z < 0 and integer a > 0, where every term is positive
+# exp(z) |z|^-a |γ(a,z)| for z < -a and integer a > 0
 function _gamma_lower_negative_sum(a::T, z::T; maxiter::Int=50_000) where {T<:Real}
-    power = one(z)
-    total = inv(a)
+    # Integrate by parts until the power of the integrand is used up, at k = a.
+    term = -inv(z)
+    total = zero(z)
     for k = 1:maxiter
-        power *= -z / k
-        term = power / (a + k)
+        k == a && return total - expm1(z) * term
         total += term
-        term <= eps(T) * total && return total
+        abs(term) <= eps(T) * total && return total
+        term *= (a - k) / z
     end
     throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
 end
@@ -183,20 +192,20 @@ end
 ## Regularised incomplete gamma
 ####################################
 
-# value * z^a exp(-z) / Γ(a)
+# value * z^a exp(-z) / Γ(a), with |z|^a for real z < 0
 function _ig_scale(a::T, z::T, value::T) where {T}
     if T <: Union{Float32,Float64} && a >= 12
         # Γ(a) = sqrt(2π/a) (a/e)^a exp(tail). Pulling out (a/e)^a avoids cancelling
         # terms of size a*log(a).
         μ = (z - a) / a
-        ϕ = 2z < a ? log(z / a) - μ : log1pmx(μ)
+        ϕ = 2z < a ? log(abs(z) / a) - μ : log1pmx(μ)
         tail = evalpoly(inv(a * a), _real_stirling_coeffs(T)) / a
         return sqrt(a / (2 * T(π))) * _En_safeexpmult(a * ϕ - tail, value)
     end
-    exponent = a * log(z) - z
+    exponent = a * _log_or_logabs(z) - z
     if isreal(a)
         x = real(a)
-        x isa Float64 && 0 < x < 12 && return _En_safeexpmult(exponent, value) / gamma(x)
+        x isa Float64 && 0 < x < 12 && return _En_safeexpmult(exponent, value / gamma(x))
         # 1/Γ(a) = a/Γ(a+1), which is more accurate for small a.
         logabs, sign = logabsgamma(x + 1)
         return x * sign * _En_safeexpmult(exponent - logabs, value)
@@ -271,15 +280,6 @@ function _gamma_inc_temme(a::T, z::T) where {T}
     return μ >= 0 ? (1 - tail, tail) : (tail, 1 - tail)
 end
 
-# P(a,z) by its series
-function _gamma_lower_series_normalized(a::T, z::T) where {T}
-    if z isa Real && z < 0
-        p = _En_safeexpmult(a * log(-z) - loggamma(a), _gamma_lower_negative_sum(a, z))
-        return iseven(a) ? p : -p
-    end
-    return _ig_scale(a, z, _gamma_lower_sum(a, z)) / a
-end
-
 # P and Q for |Re(a)| ≤ 1/2 and small z. With L = a*log(z) - loggamma(1+a) and S the origin
 # sum, P = exp(L) (1 + aS). Writing Q = 1 - P with expm1 keeps it accurate as a → 0.
 function _gamma_inc_origin(a::T, z::T) where {T}
@@ -304,7 +304,7 @@ function _gamma_inc_unsafe(a::T, z::T) where {T}
         # For small a, either of p and q can be the small one.
         (!direct || 2 * abs(q) <= 1) && return one(q) - q, q
     end
-    p = _gamma_lower_series_normalized(a, z)
+    p = _ig_scale(a, z, _gamma_lower_scaled(a, z))
     return p, one(p) - p
 end
 

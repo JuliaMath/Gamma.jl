@@ -665,6 +665,48 @@ end
     @test_throws DomainError gamma(2.5, -1.0)
 end
 
+@testset "large negative z" begin
+    # exp(-z) overflows here, but the results may not.
+    p, q = Gamma.gamma_inc(3000.0, -800.0)
+    @test p ≈ 9.66e-75 rtol=1e-3
+    @test q == 1
+    @test Gamma.gamma_inc(1e4, -1e6) == (Inf, -Inf)
+
+    # P(a,z) = (-1)^a |z|^a / Γ(a) Σ |z|^k / (k! (a+k))
+    for T in (Float32, Float64, BigFloat),
+        (a, z) in ((3000, -800), (3001, -800), (2000, -540), (30, -29), (30, -31), (30, -54),
+                   (5, -60), (2, -700), (10, -652), (900, -240))
+        ref = setprecision(2000) do
+            power = big(1.0)
+            s = power / a
+            for k in 1:4000
+                power *= big(-z) / k
+                s += power / (a + k)
+            end
+            (-1)^a * exp(a * log(big(-z)) - loggamma(big(a))) * s
+        end
+        p, q = Gamma.gamma_inc(T(a), T(z))
+        # The exponent is of size a + |z|, and its rounding error is a relative error here.
+        tol = 2 * (a - z) * eps(T)
+        if floatmin(T) < abs(ref) < floatmax(T)
+            @test abs(p - ref) <= tol * abs(ref)
+        end
+        abs(ref) < floatmax(T) && @test abs(q - (1 - ref)) <= tol * (1 + abs(ref))
+    end
+end
+
+@testset "gamma(a, z) where Γ(a) overflows" begin
+    @test gamma(1039.5, 124.7) == Inf
+    @test gamma(200.0, -1.0) == Inf
+    @test gamma(2484.0, -1710.0) == -Inf
+    @test gamma(2001.0, -1710.0) == Inf
+    @test gamma(200f0, 100f0) == Inf32
+    # Γ(a) overflows, but Γ(a,z) does not.
+    @test gamma(171.7, 171.0) ≈ gamma(big(171.7), big(171.0)) rtol=1e-12
+    ref = gamma(big(174.0) - 65im, big(-75.0) - 71im)
+    @test gamma(174.0 - 65im, -75.0 - 71im) === ComplexF64(ref) === complex(Inf, -Inf)
+end
+
 @testset "large imaginary order" begin
     # Γ(a,z) = Γ(a) - z^a Σ (-z)^k / (k! (a+k))
     function reference(a, z)
