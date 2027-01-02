@@ -7,25 +7,14 @@
 
 Compute the unnormalised upper incomplete gamma function `Γ(a,z)`.
 """
-gamma(a::T, z::T) where {T<:AbstractFloat} = _gamma(a, z)
-gamma(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} = _gamma(a, z)
-function gamma(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma(a, z)
-end
+gamma(a::Number, z::Number) = _gamma(promote(float(a), float(z))...)
 
 """
     gamma_lower(a, z)
 
 Compute the unnormalised lower incomplete gamma function `γ(a,z)`.
 """
-gamma_lower(a::T, z::T) where {T<:AbstractFloat} = _gamma_lower(a, z)
-gamma_lower(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _gamma_lower(a, z)
-function gamma_lower(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma_lower(a, z)
-end
+gamma_lower(a::Number, z::Number) = _gamma_lower(promote(float(a), float(z))...)
 
 """
     gamma_inc(a, z)
@@ -33,543 +22,301 @@ end
 Return the regularised lower and upper incomplete gamma functions `(P, Q)`,
 with `P + Q = 1`.
 """
-gamma_inc(a::T, z::T) where {T<:AbstractFloat} = _gamma_inc(a, z)
-gamma_inc(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _gamma_inc(a, z)
-function gamma_inc(a::Number, z::Number)
-    a, z = promote(float(a), float(z))
-    return _gamma_inc(a, z)
-end
+gamma_inc(a::Number, z::Number) = _gamma_inc(promote(float(a), float(z))...)
 
 ####################################
 ## Shared numerical methods
 ####################################
 
-function _gamma_lower_series(a::T, z::T;
-                             maxiter::Union{Nothing,Int}=nothing) where {T}
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
-    term = one(z) / a
-    total = term
+# Σ_{n≥0} z^n / ((a+1)...(a+n)), so that γ(a,z) = z^a exp(-z) / a times this
+function _gamma_lower_sum(a::T, z::T; maxiter::Int=50_000) where {T}
+    tol = 8 * eps(real(T))
+    term = total = one(z)
     stable = 0
-    for n = 1:cap
+    for n = 1:maxiter
         term *= z / (a + n)
         total += term
-        if _En_converged(term, total, zero(total), tol)
-            stable += 1
-            stable >= 2 &&
-                return _En_safeexpmult(a * log(z) - z, total)
-        else
-            stable = 0
+        stable = _En_converged(term, total, total, tol) ? stable + 1 : 0
+        stable >= 2 && return total
+    end
+    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
+end
+
+# exp(z) |z|^-a γ(a,z) for real z < 0 and integer a > 0, and exp(z) z^-a γ(a,z) otherwise
+function _gamma_lower_scaled(a::T, z::T) where {T}
+    z isa Real && z < 0 || return _gamma_lower_sum(a, z) / a
+    # The sum alternates here, but the terms only cancel once they grow, at |z| > a.
+    scaled = -z <= a ? _gamma_lower_sum(a, z) / a : _gamma_lower_negative_sum(a, z)
+    return isodd(a) ? -scaled : scaled
+end
+
+_gamma_lower_series(a::T, z::T) where {T} =
+    _En_safeexpmult(a * _log_or_logabs(z) - z, _gamma_lower_scaled(a, z))
+
+_log_or_logabs(z::Real) = log(abs(z))
+_log_or_logabs(z::Complex) = log(z)
+
+# Whether to compute γ(a,z) by its series rather than from Γ(a,z). For Re(a) < 0 the
+# series cancels unless Im(a) is large, while Γ(a,z) is accurate everywhere.
+function _gamma_lower_direct(a::T, z::T) where {T}
+    z isa Real && z < 0 && return true
+    abs(imag(a)) > 2 && _En_use_gamma_series(1 - a, z) && return true
+    real(a) < 0 && return false
+    return T <: Real ? z <= a + T(0.1) : abs(z) < abs(a) + 1
+end
+
+# Working bits to add to the current BigFloat precision.
+function _incomplete_gamma_guard(a, z)
+    p = precision(BigFloat)
+    # The prefactor z^a exp(-z) / Γ(a) cancels terms of size a*log(a).
+    guard = max(24, ndigits(p; base=2) + 12) + max(0, exponent(abs(a) + abs(z) + 1))
+    if abs(z) * 15 < p + guard
+        # The origin expansion of E_{1-a}(z) and its recurrence lose up to about exp(3|z|).
+        guard += ceil(Int, 4.5 * Float64(abs(z)))
+        # Near a pole at a = 0, -1, ... the distance to it has fewer correct bits.
+        if 2 * real(a) < 1 && !isinteger(a)
+            guard += clamp(-exponent(abs(a - round(real(a)))), 0, p)
         end
     end
-    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, cap))
+    return guard
 end
 
-function _gamma_upper_cf(a::T, z::T) where {T<:AbstractFloat}
-    # Γ(a,z) = z^a E_{1-a}(z).
-    ν = 1 - a
-    scaled, _, _ = _En_cf_nogamma(ν, z)
-    return _En_safeexpmult(a * log(z) - z, scaled)
-end
+_round_big(t::Tuple) = map(_round_big, t)
 
-function _gamma_upper_cf(
-    a::Complex{T}, z::Complex{T}
-) where {T<:AbstractFloat}
-    ν = 1 - a
-    scaled = if real(z) > 0
-        _En_cf_nogamma(ν, z)[1]
-    else
-        _expint_left_halfplane(ν, z, true)
+# Evaluate f(x, z). a is the first argument of Γ(a,z). Everything is real on the positive
+# real axis, and the real methods handle more cases there.
+function _evaluate(f::F, x::T, z::T, a) where {F,T}
+    if T <: Complex && isreal(x) && isreal(z) && real(z) > 0
+        value = _with_guard_bits(f, real(x), real(z), real(a))
+        return value isa Tuple ? T.(value) : T(value)
     end
-    return _En_safeexpmult(a * log(z) - z, scaled)
+    return _with_guard_bits(f, x, z, a)
 end
 
-function _gamma_lower_direct(a::T, z::T) where {T<:AbstractFloat}
-    if a > 0 && z >= 0
-        return z <= a + oftype(a, 0.1)
+# Evaluate f(x, z), with guard bits for BigFloat.
+_with_guard_bits(f::F, x::T, z::T, a) where {F,T} = f(x, z)
+function _with_guard_bits(
+    f::F, x::T, z::T, a
+) where {F,T<:Union{BigFloat,Complex{BigFloat}}}
+    p = precision(BigFloat)
+    value = setprecision(p + _incomplete_gamma_guard(a, z)) do
+        f(_round_big(x), _round_big(z))
     end
-    absa = abs(a)
-    return abs(z) < absa + one(absa)
-end
-
-function _gamma_lower_direct(
-    a::Complex{T}, z::Complex{T}
-) where {T<:AbstractFloat}
-    if isreal(a) && isreal(z) && real(a) > 0 && real(z) >= 0
-        return real(z) <= real(a) + oftype(real(a), 0.1)
-    end
-    absa = abs(a)
-    return abs(z) < absa + one(real(absa))
+    return _round_big(value)
 end
 
 function _gamma_upper_unsafe(a::T, z::T) where {T}
-    if _gamma_lower_direct(a, z)
-        lower = _gamma_lower_series(a, z)
-        return gamma(a) - lower
+    iszero(z) && return gamma(a)
+    # Γ(a) - γ(a,z) cancels near the poles at a = 0, -1, ...
+    if 2 * real(a) > 1 && _gamma_lower_direct(a, z)
+        complete = gamma(a)
+        isfinite(complete) && return complete - _gamma_lower_series(a, z)
+        return _En_safeexpmult(loggamma(a), _gamma_inc_unsafe(a, z)[2])
     end
-    return _gamma_upper_cf(a, z)
+    return _En_safeexpmult(a * log(z) - z, _gamma_upper_scaled(a, z))
+end
+
+# exp(z) z^-a Γ(a,z) = exp(z) E_{1-a}(z)
+function _gamma_upper_scaled(a::T, z::T) where {T}
+    if 2 * real(a) <= 1 && _En_use_origin(1 - a, z)
+        return _En_safeexpmult(z, _En_origin(1 - a, z))
+    end
+    return _expint_from_cf(1 - a, z, true)
 end
 
 function _gamma_lower_unsafe(a::T, z::T) where {T}
-    if _gamma_lower_direct(a, z)
-        return _gamma_lower_series(a, z)
-    end
+    _gamma_lower_direct(a, z) && return _gamma_lower_series(a, z)
     complete = gamma(a)
-    upper = _gamma_upper_cf(a, z)
-    return complete - upper
+    return isinf(complete) ? complete : complete - _gamma_upper_unsafe(a, z)
+end
+
+# exp(z) |z|^-a |γ(a,z)| for z < -a and integer a > 0
+function _gamma_lower_negative_sum(a::T, z::T; maxiter::Int=50_000) where {T<:Real}
+    # Integrate by parts until the power of the integrand is used up, at k = a.
+    term = -inv(z)
+    total = zero(z)
+    for k = 1:maxiter
+        k == a && return total - expm1(z) * term
+        total += term
+        abs(term) <= eps(T) * total && return total
+        term *= (a - k) / z
+    end
+    throw(IncompleteGammaConvergenceError(:lower_incomplete_gamma_series, maxiter))
 end
 
 ####################################
-## Upper incomplete gamma
+## Domain checks
 ####################################
 
-_gamma(a::Float16, z::Float16) =
-    Float16(_gamma(Float32(a), Float32(z)))
-_gamma(a::ComplexF16, z::ComplexF16) =
-    ComplexF16(_gamma(ComplexF32(a), ComplexF32(z)))
-
-function _gamma(a::T, z::T) where {T<:AbstractFloat}
-    z < 0 && !isinteger(a) &&
+function _check_incomplete_gamma_domain(a, z; pole_at_a::Bool)
+    z isa Real && z < 0 && !(isinteger(a) && a > 0) &&
         throw(DomainError(
             z,
             "a negative real z has a complex principal value; pass complex(z)",
         ))
-    if !(a > 0)
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-        isinteger(a) && return _gamma_upper_cf(a, z)
-    end
-    return _gamma_upper_unsafe(a, z)
-end
-
-function _gamma(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat}
     if !(real(a) > 0)
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-        isreal(a) && isinteger(real(a)) && return _gamma_upper_cf(a, z)
-    end
-    return _gamma_upper_unsafe(a, z)
-end
-
-function _gamma(a::BigFloat, z::BigFloat)
-    z < 0 && !isinteger(a) &&
-        throw(DomainError(
-            z,
-            "a negative real z has a complex principal value; pass complex(z)",
-    ))
-    if !(a > 0)
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-        isinteger(a) && return _gamma_upper_cf(a, z)
-    end
-    p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        value = _gamma_upper_unsafe(BigFloat(a), BigFloat(z))
-        setprecision(p) do
-            BigFloat(value)
-        end
-    end
-end
-
-function _gamma(a::Complex{BigFloat}, z::Complex{BigFloat})
-    if !(real(a) > 0)
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-        isreal(a) && isinteger(real(a)) && return _gamma_upper_cf(a, z)
-    end
-    p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        ahi = Complex{BigFloat}(BigFloat(real(a)), BigFloat(imag(a)))
-        zhi = Complex{BigFloat}(BigFloat(real(z)), BigFloat(imag(z)))
-        value = _gamma_upper_unsafe(ahi, zhi)
-        setprecision(p) do
-            Complex{BigFloat}(BigFloat(real(value)), BigFloat(imag(value)))
-        end
+        pole_at_a && isinteger(a) &&
+            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
+        iszero(z) &&
+            throw(DomainError(z, "the incomplete gamma is singular at z = 0"))
     end
 end
 
 ####################################
-## Lower incomplete gamma
+## Upper and lower incomplete gamma
 ####################################
 
-_gamma_lower(a::Float16, z::Float16) =
-    Float16(_gamma_lower(Float32(a), Float32(z)))
-_gamma_lower(a::ComplexF16, z::ComplexF16) =
-    ComplexF16(_gamma_lower(ComplexF32(a), ComplexF32(z)))
+_gamma(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T(_gamma(widen(a), widen(z)))
 
-function _gamma_lower(a::T, z::T) where {T<:AbstractFloat}
-    z < 0 && !isinteger(a) &&
-        throw(DomainError(
-            z,
-            "a negative real z has a complex principal value; pass complex(z)",
-        ))
-    if !(a > 0)
-        isinteger(a) &&
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        iszero(z) && throw(DomainError(
-            z, "the lower incomplete gamma is singular at z = 0"
-        ))
+function _gamma(a::T, z::T) where {T}
+    _check_incomplete_gamma_domain(a, z; pole_at_a=false)
+    if !(isfinite(a) && isfinite(z))
+        return isfinite(a) && _is_real_inf(z) ? zero(z) : T(NaN)
     end
-    return _gamma_lower_unsafe(a, z)
+    return _evaluate(_gamma_upper_unsafe, a, z, a)
 end
 
-function _gamma_lower(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat}
-    if !(real(a) > 0)
-        if isreal(a) && isinteger(real(a))
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        end
-        iszero(z) && throw(DomainError(
-            z, "the lower incomplete gamma is singular at z = 0"
-        ))
-    end
-    return _gamma_lower_unsafe(a, z)
-end
+_gamma_lower(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T(_gamma_lower(widen(a), widen(z)))
 
-function _gamma_lower(a::BigFloat, z::BigFloat)
-    z < 0 && !isinteger(a) &&
-        throw(DomainError(
-            z,
-            "a negative real z has a complex principal value; pass complex(z)",
-        ))
-    if !(a > 0)
-        isinteger(a) &&
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        iszero(z) && throw(DomainError(
-            z, "the lower incomplete gamma is singular at z = 0"
-        ))
+function _gamma_lower(a::T, z::T) where {T}
+    _check_incomplete_gamma_domain(a, z; pole_at_a=true)
+    if !(isfinite(a) && isfinite(z))
+        return isfinite(a) && _is_real_inf(z) ? gamma(a) : T(NaN)
     end
-    p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        value = _gamma_lower_unsafe(BigFloat(a), BigFloat(z))
-        setprecision(p) do
-            BigFloat(value)
-        end
-    end
-end
-
-function _gamma_lower(a::Complex{BigFloat}, z::Complex{BigFloat})
-    if !(real(a) > 0)
-        if isreal(a) && isinteger(real(a))
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        end
-        iszero(z) && throw(DomainError(
-            z, "the lower incomplete gamma is singular at z = 0"
-        ))
-    end
-    p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        ahi = Complex{BigFloat}(BigFloat(real(a)), BigFloat(imag(a)))
-        zhi = Complex{BigFloat}(BigFloat(real(z)), BigFloat(imag(z)))
-        value = _gamma_lower_unsafe(ahi, zhi)
-        setprecision(p) do
-            Complex{BigFloat}(BigFloat(real(value)), BigFloat(imag(value)))
-        end
-    end
+    return _evaluate(_gamma_lower_unsafe, a, z, a)
 end
 
 ####################################
 ## Regularised incomplete gamma
 ####################################
 
-Base.@noinline function _ig_transition_exponent(a::T, z::T) where {T}
-    ratio = z / a
-    return a * log(a) - a + a * (Base.@inline logmxp1(ratio))
+# value * z^a exp(-z) / Γ(a), with |z|^a for real z < 0
+function _ig_scale(a::T, z::T, value::T) where {T}
+    if T <: Union{Float32,Float64} && a >= 12
+        # Γ(a) = sqrt(2π/a) (a/e)^a exp(tail). Pulling out (a/e)^a avoids cancelling
+        # terms of size a*log(a).
+        μ = (z - a) / a
+        ϕ = 2z < a ? log(abs(z) / a) - μ : log1pmx(μ)
+        tail = evalpoly(inv(a * a), _real_stirling_coeffs(T)) / a
+        return sqrt(a / (2 * T(π))) * _En_safeexpmult(a * ϕ - tail, value)
+    end
+    exponent = a * _log_or_logabs(z) - z
+    if isreal(a)
+        x = real(a)
+        x isa Float64 && 0 < x < 12 && return _En_safeexpmult(exponent, value / gamma(x))
+        # 1/Γ(a) = a/Γ(a+1), which is more accurate for small a.
+        logabs, sign = logabsgamma(x + 1)
+        return x * sign * _En_safeexpmult(exponent - logabs, value)
+    end
+    return _En_safeexpmult(exponent - loggamma(a), value)
 end
 
-function _ig_exponent(a::T, z::T) where {T<:AbstractFloat}
-    if a >= oftype(a, 50) && z > 0
-        if oftype(a, 0.75) * a <= z <= oftype(a, 1.25) * a
-            z == a && return a * log(a) - a
-            return _ig_transition_exponent(a, z)
-        end
-    end
-    return a * log(z) - z
-end
+# Taylor coefficients of η/(λ-1) in η, from the first power on, where λ - 1 - log(λ) = η²/2.
+_temme_coeffs(::Type{Float64}) = (
+    -0.3333333333333333, 0.08333333333333333, -0.014814814814814815,
+    0.0011574074074074073, 0.0003527336860670194, -0.0001787551440329218,
+    3.919263178522438e-5, -2.185448510679992e-6, -1.85406221071516e-6,
+    8.296711340953087e-7, -1.7665952736826078e-7, 6.707853543401498e-9,
+    1.0261809784240309e-8, -4.382036018453353e-9, 9.14769958223679e-10,
+    -2.5514193994946248e-11, -5.830772132550426e-11, 2.4361948020667415e-11,
+    -5.0276692801141755e-12, 1.1004392031956135e-13, 3.371763262400985e-13,
+    -1.392388722418162e-13, 2.8534893807047445e-14, -5.139111834242572e-16,
+    -1.9752288294349442e-15, 8.099521156704561e-16,
+)
+_temme_coeffs(::Type{Float32}) = (
+    -0.33333334f0, 0.083333336f0, -0.014814815f0, 0.0011574074f0, 0.00035273368f0,
+    -0.00017875514f0, 3.919263f-5, -2.1854485f-6, -1.8540622f-6,
+)
 
-# Adapted from SpecialFunctions.jl 2.8.0 (MIT license).
-function _gamma_inc_taylor_x(a::Float64, x::Float64)
-    l = 3.0
-    c = x
-    total = x / (a + 3.0)
-    tol = 15e-15 / (a + 1.0)
-    while true
-        l += 1.0
-        c *= -x / l
-        term = c / (a + l)
-        total += term
-        abs(term) <= tol && break
-    end
-
-    correction =
-        a * x * ((total / 6.0 - 0.5 / (a + 2.0)) * x + 1.0 / (a + 1.0))
-    exponent = a * log(x)
-
-    h = if a < 0.1
-        top = evalpoly(a, (
-            0.577215664901533, -0.409078193005776, -0.230975380857675,
-            0.0597275330452234, 0.007669681649490,
-            -0.00514889771323592, 0.000589597428611429,
-        ))
-        bottom = evalpoly(a, (
-            1.0, 0.427569613095214, 0.158451672430138,
-            0.0261132021441447, 0.00423244297896961,
-        ))
-        a * top / bottom
-    else
-        inv(gamma(a + 1.0)) - 1.0
-    end
-    inverse_gamma = 1.0 + h
-
-    if (x < 0.25 && exponent > -0.13394) || a < x / 2.59
-        power_minus_one = expm1(exponent)
-        power = 1.0 + power_minus_one
-        q = max(
-            (power * correction - power_minus_one) * inverse_gamma - h,
-            0.0,
-        )
-        return 1.0 - q, q
-    end
-
-    p = exp(exponent) * inverse_gamma * (1.0 - correction)
-    return p, 1.0 - p
-end
-
-function _gamma_lower_series_normalized(
-    a::T, z::T; maxiter::Union{Nothing,Int}=nothing
-) where {T}
-    iszero(z) && return zero(z)
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
-    term = one(z)
-    total = term
-    stable = 0
-    for n = 1:cap
-        term *= z / (a + n)
-        total += term
-        if _En_converged(term, total, zero(total), tol)
-            stable += 1
-            if stable >= 2
-                exponent = a * log(z) - z
-                gamma_argument = a + one(a)
-                return _gamma_lower_series_normalized_result(
-                    exponent, gamma_argument, total
-                )
-            end
-        else
-            stable = 0
-        end
-    end
-    throw(IncompleteGammaConvergenceError(
-        :normalized_lower_incomplete_gamma_series, cap
-    ))
-end
-
-function _gamma_lower_series_normalized_result(
-    exponent::T, gamma_argument::T, total::T
-) where {T<:AbstractFloat}
-    logabs, sign = logabsgamma(gamma_argument)
-    return sign * _En_safeexpmult(exponent - logabs, total)
-end
-
-function _gamma_lower_series_normalized_result(
-    exponent::Complex{T}, gamma_argument::Complex{T}, total::Complex{T}
-) where {T<:AbstractFloat}
-    if isreal(gamma_argument)
-        logabs, sign = logabsgamma(real(gamma_argument))
-        return sign * _En_safeexpmult(exponent - logabs, total)
-    end
-    return _En_safeexpmult(exponent - loggamma(gamma_argument), total)
-end
-
-function _gamma_inc_unsafe(a::Float64, z::Float64)
-    if 0 < a < 1 && 0 < z < 1.1
-        return _gamma_inc_taylor_x(a, z)
-    end
-    if _gamma_lower_direct(a, z)
-        p = _gamma_lower_series_normalized(a, z)
-        return p, one(p) - p
-    end
-    ν = 1 - a
-    scaled, _, _ = _En_cf_nogamma(ν, z)
-    exponent = _ig_exponent(a, z)
-    return _gamma_inc_from_upper(a, scaled, exponent)
-end
-
-function _gamma_inc_unsafe(a::T, z::T) where {T<:AbstractFloat}
-    if _gamma_lower_direct(a, z)
-        p = _gamma_lower_series_normalized(a, z)
-        return p, one(p) - p
-    end
-    ν = 1 - a
-    scaled, _, _ = _En_cf_nogamma(ν, z)
-    exponent = _ig_exponent(a, z)
-    return _gamma_inc_from_upper(a, scaled, exponent)
-end
-
-function _gamma_inc_unsafe(
-    a::Complex{T}, z::Complex{T}
-) where {T<:AbstractFloat}
-    if _gamma_lower_direct(a, z)
-        p = _gamma_lower_series_normalized(a, z)
-        return p, one(p) - p
-    end
-    ν = 1 - a
-    scaled = if real(z) > 0
-        _En_cf_nogamma(ν, z)[1]
-    else
-        _expint_left_halfplane(ν, z, true)
-    end
-    exponent = a * log(z) - z
-    return _gamma_inc_from_upper(a, scaled, exponent)
-end
-
-function _gamma_inc_from_upper(a::Float64, scaled::Float64,
-                               exponent::Float64)
-    if 0 < a <= 11.5
-        denominator = gamma(a)
-        numerator = exp(exponent)
-        q = numerator * scaled / denominator
-        return one(q) - q, q
-    end
-    logabs, sign = logabsgamma(a)
-    q = sign * _En_safeexpmult(exponent - logabs, scaled)
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(a::T, scaled::T,
-                               exponent::T) where {T<:AbstractFloat}
-    logabs, sign = logabsgamma(a)
-    q = sign * _En_safeexpmult(exponent - logabs, scaled)
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(a::ComplexF64, scaled::ComplexF64,
-                               exponent::ComplexF64)
-    if isreal(a) && 0 < real(a) <= 11.5
-        denominator = gamma(real(a))
-        numerator = exp(exponent)
-        if isfinite(numerator) && !iszero(numerator)
-            q = numerator * scaled / denominator
-            isfinite(q) && !iszero(q) && return one(q) - q, q
-        end
-    end
-    q = if isreal(a)
-        logabs, sign = logabsgamma(real(a))
-        sign * _En_safeexpmult(exponent - logabs, scaled)
-    else
-        _En_safeexpmult(exponent - loggamma(a), scaled)
-    end
-    return one(q) - q, q
-end
-
-function _gamma_inc_from_upper(
-    a::Complex{T}, scaled::Complex{T}, exponent::Complex{T}
-) where {T<:AbstractFloat}
-    q = if isreal(a)
-        logabs, sign = logabsgamma(real(a))
-        sign * _En_safeexpmult(exponent - logabs, scaled)
-    else
-        _En_safeexpmult(exponent - loggamma(a), scaled)
-    end
-    return one(q) - q, q
-end
-
-function _gamma_inc(a::Float16, z::Float16)
-    p, q = _gamma_inc(Float32(a), Float32(z))
-    return Float16(p), Float16(q)
-end
-
-function _gamma_inc(a::ComplexF16, z::ComplexF16)
-    p, q = _gamma_inc(ComplexF32(a), ComplexF32(z))
-    return ComplexF16(p), ComplexF16(q)
-end
-
-function _gamma_inc(a::T, z::T) where {T<:AbstractFloat}
-    z < 0 && !isinteger(a) &&
-        throw(DomainError(
-            z,
-            "a negative real z has a complex principal value; pass complex(z)",
-        ))
-    if !(a > 0)
-        isinteger(a) &&
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-    end
-    return _gamma_inc_unsafe(a, z)
-end
-
-function _gamma_inc(a::Complex{T}, z::Complex{T}) where {T<:AbstractFloat}
-    if !(real(a) > 0)
-        if isreal(a) && isinteger(real(a))
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        end
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-    end
-    return _gamma_inc_unsafe(a, z)
-end
-
-function _gamma_inc(a::BigFloat, z::BigFloat)
-    z < 0 && !isinteger(a) &&
-        throw(DomainError(
-            z,
-            "a negative real z has a complex principal value; pass complex(z)",
-        ))
-    if !(a > 0)
-        isinteger(a) &&
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
-    end
+# For p bits and |z/a - 1| ≤ 1/2, each coefficient gains at least 2.5 bits.
+const _TEMME_COEFFS_BIG = Dict{Int,Vector{BigFloat}}()
+const _TEMME_COEFFS_BIG_LOCK = ReentrantLock()
+function _temme_coeffs(::Type{BigFloat})
     p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        lower, upper = _gamma_inc_unsafe(BigFloat(a), BigFloat(z))
-        setprecision(p) do
-            BigFloat(lower), BigFloat(upper)
-        end
+    lock(_TEMME_COEFFS_BIG_LOCK) do
+        length(_TEMME_COEFFS_BIG) > 100 && empty!(_TEMME_COEFFS_BIG)
+        get!(() -> setprecision(() -> _temme_coeffs_big(2p ÷ 5 + 10), p + 64), _TEMME_COEFFS_BIG, p)
     end
 end
+# With λ - 1 = Σ m_k η^k, the coefficients m_k follow from (λ-1) dλ/dη = ηλ. Then divide.
+function _temme_coeffs_big(n::Int)
+    m = ones(BigFloat, n + 1)
+    for k = 2:n+1
+        s = sum((j * m[k+1-j] * m[j] for j = 2:k-1); init=big(0.0))
+        m[k] = (m[k-1] - s) / (k + 1)
+    end
+    f = ones(BigFloat, n + 1)
+    for k = 1:n
+        f[k+1] = -sum(m[j+1] * f[k+1-j] for j = 1:k)
+    end
+    return f[2:end]
+end
+# The smallest a for which the expansion reaches full precision
+_temme_min(::Type{T}) where {T<:Union{Float32,Float64}} = T(12)
+_temme_min(::Type{BigFloat}) = BigFloat(precision(BigFloat))
 
-function _gamma_inc(a::Complex{BigFloat}, z::Complex{BigFloat})
-    if !(real(a) > 0)
-        if isreal(a) && isinteger(real(a))
-            throw(DomainError(a, "the lower incomplete gamma has a pole at a"))
-        end
-        iszero(z) && throw(DomainError(
-            z, "the upper incomplete gamma is singular at z = 0"
-        ))
+# Temme's uniform expansion for large a and z near a. With λ = z/a and y = aη²/2,
+#   Q(a,z) = erfc(±sqrt(y))/2 + exp(-y) S(η) / sqrt(2πa), with the sign of η.
+# S comes from the backward recurrence of Gil, Segura & Temme, "Efficient and accurate
+# algorithms for the computation and inversion of the incomplete gamma function ratios",
+# SIAM J. Sci. Comput. 34 (2012).
+function _gamma_inc_temme(a::T, z::T) where {T}
+    μ = (z - a) / a
+    half_η² = -log1pmx(μ)
+    η = copysign(sqrt(2 * half_η²), μ)
+    y = a * half_η²
+    coeffs = _temme_coeffs(T)
+    β = βnext = S = zero(T)
+    for n = length(coeffs):-1:1
+        β, βnext = coeffs[n] + (n + 1) * βnext / a, β
+        S = muladd(S, η, β)
     end
-    p = precision(BigFloat)
-    guard = max(24, ndigits(p; base=2) + 12)
-    return setprecision(p + guard) do
-        ahi = Complex{BigFloat}(BigFloat(real(a)), BigFloat(imag(a)))
-        zhi = Complex{BigFloat}(BigFloat(real(z)), BigFloat(imag(z)))
-        lower, upper = _gamma_inc_unsafe(ahi, zhi)
-        setprecision(p) do
-            (
-                Complex{BigFloat}(
-                    BigFloat(real(lower)), BigFloat(imag(lower))
-                ),
-                Complex{BigFloat}(
-                    BigFloat(real(upper)), BigFloat(imag(upper))
-                ),
-            )
-        end
+    # 1 + βnext/a is the Stirling correction factor of Γ(a).
+    R = S / ((1 + βnext / a) * sqrt(2 * T(π) * a))
+    # The smaller of p and q
+    tail = exp(-y) * (erfcx(sqrt(y)) / 2 + flipsign(R, μ))
+    return μ >= 0 ? (1 - tail, tail) : (tail, 1 - tail)
+end
+
+# P and Q for |Re(a)| ≤ 1/2 and small z. With L = a*log(z) - loggamma(1+a) and S the origin
+# sum, P = exp(L) (1 + aS). Writing Q = 1 - P with expm1 keeps it accurate as a → 0.
+function _gamma_inc_origin(a::T, z::T) where {T}
+    L = a * (log(z) - _loggamma1p_ratio(a))
+    as = a * _En_origin_sum(a, z)
+    m = expm1(L)
+    q = -m - (1 + m) * as
+    2 * abs(q) <= 1 && return one(q) - q, q
+    p = exp(L) * (1 + as)
+    return p, one(p) - p
+end
+
+function _gamma_inc_unsafe(a::T, z::T) where {T}
+    iszero(z) && return zero(z), one(z)
+    if T <: Real && a >= _temme_min(T) && a / 2 <= z <= 3 * (a / 2)
+        return _gamma_inc_temme(a, z)
     end
+    2 * abs(real(a)) <= 1 && _En_use_origin(1 - a, z) && return _gamma_inc_origin(a, z)
+    direct = _gamma_lower_direct(a, z)
+    if !direct || 2 * real(a) <= 1
+        q = _ig_scale(a, z, _gamma_upper_scaled(a, z))
+        # For small a, either of p and q can be the small one.
+        (!direct || 2 * abs(q) <= 1) && return one(q) - q, q
+    end
+    p = _ig_scale(a, z, _gamma_lower_scaled(a, z))
+    return p, one(p) - p
+end
+
+_gamma_inc(a::T, z::T) where {T<:Union{Float16,ComplexF16}} =
+    T.(_gamma_inc(widen(a), widen(z)))
+
+function _gamma_inc(a::T, z::T) where {T}
+    _check_incomplete_gamma_domain(a, z; pole_at_a=true)
+    if !(isfinite(a) && isfinite(z))
+        isfinite(a) && _is_real_inf(z) && return one(z), zero(z)
+        _is_real_inf(a) && isfinite(z) && return zero(z), one(z)
+        return T(NaN), T(NaN)
+    end
+    return _evaluate(_gamma_inc_unsafe, a, z, a)
 end

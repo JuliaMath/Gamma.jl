@@ -26,13 +26,7 @@ end
 Compute the generalized exponential integral
 `E_ν(z) = ∫₁^∞ exp(-z*t)/t^ν dt` on its principal branch.
 """
-expint(ν::T, z::T) where {T<:AbstractFloat} = _expint(ν, z, false)
-expint(ν::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _expint(ν, z, false)
-function expint(ν::Number, z::Number)
-    ν, z = promote(float(ν), float(z))
-    return _expint(ν, z, false)
-end
+expint(ν::Number, z::Number) = _expint(promote(float(ν), float(z))..., false)
 expint(z::Number) = expint(one(z), z)
 
 """
@@ -42,80 +36,71 @@ expint(z::Number) = expint(one(z), z)
 Compute the exponentially scaled generalized exponential integral
 `exp(z) * E_ν(z)`.
 """
-expintx(ν::T, z::T) where {T<:AbstractFloat} = _expint(ν, z, true)
-expintx(ν::Complex{T}, z::Complex{T}) where {T<:AbstractFloat} =
-    _expint(ν, z, true)
-function expintx(ν::Number, z::Number)
-    ν, z = promote(float(ν), float(z))
-    return _expint(ν, z, true)
-end
+expintx(ν::Number, z::Number) = _expint(promote(float(ν), float(z))..., true)
 expintx(z::Number) = expintx(one(z), z)
 
 ####################################
 ## Evaluation dispatch
 ####################################
 
-_expint(ν::Float16, z::Float16, expscaled::Bool) =
-    Float16(_expint(Float32(ν), Float32(z), expscaled))
-_expint(ν::ComplexF16, z::ComplexF16, expscaled::Bool) =
-    ComplexF16(_expint(ComplexF32(ν), ComplexF32(z), expscaled))
+_expint(ν::T, z::T, expscaled::Bool) where {T<:Union{Float16,ComplexF16}} =
+    T(_expint(widen(ν), widen(z), expscaled))
 
-function _expint(ν::T, z::T, expscaled::Bool) where {T<:AbstractFloat}
+function _expint(ν::T, z::T, expscaled::Bool) where {T}
     if isnan(ν) || isnan(z)
         return oftype(z, NaN) * z
-    elseif z < 0
+    elseif z isa Real && z < 0
         throw(DomainError(z,
             "expint has a complex value for negative z; pass complex(z)"))
     elseif iszero(z)
-        return oftype(z, ν > 1 ? inv(ν - 1) : T(Inf))
+        return real(ν) > 1 ? inv(ν - 1) : oftype(z, Inf)
+    elseif !(isfinite(ν) && isfinite(z))
+        vanishes = isfinite(ν) ? _is_real_inf(z) : _is_real_inf(ν) && isfinite(z)
+        return vanishes ? zero(z) : oftype(z, NaN)
     elseif iszero(ν)
         return expscaled ? inv(z) : exp(-z) / z
     end
-    return _expint_unsafe(ν, z, expscaled)
+    return _evaluate((ν, z) -> _expint_unsafe(ν, z, expscaled), ν, z, 1 - ν)
 end
 
-function _expint(ν::Complex{T}, z::Complex{T},
-                 expscaled::Bool) where {T<:AbstractFloat}
-    if isnan(ν) || isnan(z)
-        return oftype(z, NaN) * z
-    elseif iszero(z)
-        return oftype(z, real(ν) > 1 ? inv(ν - 1) : T(Inf))
-    elseif iszero(ν)
-        return expscaled ? inv(z) : exp(-z) / z
+_is_real_inf(z) = real(z) == Inf && isfinite(imag(z))
+
+function _expint_unsafe(ν::T, z::T, expscaled::Bool) where {T}
+    if _En_use_origin(ν, z)
+        result = _En_origin(ν, z)
+        return expscaled ? _En_safeexpmult(z, result) : result
     end
-    return _expint_unsafe(ν, z, expscaled)
+    # Here the continued fraction can converge to a wrong value.
+    real(ν) < 0 && _gamma_lower_direct(1 - ν, z) &&
+        return _expint_from_gamma(ν, z, expscaled)
+    return _expint_from_cf(ν, z, expscaled)
 end
 
-function _expint_unsafe(ν::T, z::T,
-                        expscaled::Bool) where {T<:AbstractFloat}
-    if abs2(z) < 9
-        positive_integer = isinteger(ν) && ν > 0
-        if !positive_integer || ν <= typemax(Int)
-            result = positive_integer ? _En_expand_origin_posint(ν, z) :
-                                        _En_expand_origin_general(ν, z)
-            return expscaled ? _En_safeexpmult(z, result) : result
-        end
+# E_ν(z) away from the origin. This is also Γ(1-ν,z) z^(ν-1).
+function _expint_from_cf(ν::T, z::T, expscaled::Bool) where {T}
+    if _En_use_gamma_series(ν, z)
+        a = 1 - ν
+        scaled = exp(loggamma(a) - a * log(z) + z) - _gamma_lower_sum(a, z) / a
+        return expscaled ? scaled : _En_safeexpmult(-z, scaled)
+    elseif T <: Complex && real(z) <= 0
+        return _expint_left_halfplane(ν, z, expscaled)
     end
-    cf, _, _ = _En_cf_nogamma(ν, z)
+    cf = _En_cf(ν, z)
     return expscaled ? cf : _En_safeexpmult(-z, cf)
 end
 
-function _expint_unsafe(ν::Complex{T}, z::Complex{T},
-                        expscaled::Bool) where {T<:AbstractFloat}
-    if abs2(z) < 9
-        realν = real(ν)
-        positive_integer = isreal(ν) && isinteger(realν) && realν > 0
-        if !positive_integer || realν <= typemax(Int)
-            result = positive_integer ? _En_expand_origin_posint(realν, z) :
-                                        _En_expand_origin_general(ν, z)
-            return expscaled ? _En_safeexpmult(z, result) : result
-        end
-    end
-    if real(z) > 0
-        cf, _, _ = _En_cf_nogamma(ν, z)
-        return expscaled ? cf : _En_safeexpmult(-z, cf)
-    end
-    return _expint_left_halfplane(ν, z, expscaled)
+# The continued fraction breaks down when |Im(ν)| is larger than about |z|. There the
+# series for γ(1-ν,z) does not cancel.
+_En_use_gamma_series(ν::Real, z::Real) = false
+_En_use_gamma_series(ν::Complex, z::Complex) = abs(z) <= abs(imag(ν))
+
+# E_ν(z) = z^(ν-1) Γ(1-ν) Q(1-ν,z)
+function _expint_from_gamma(ν::T, z::T, expscaled::Bool) where {T}
+    a = 1 - ν
+    _, q = _gamma_inc_unsafe(a, z)
+    exponent = loggamma(a) - a * log(z)
+    expscaled && (exponent += z)
+    return _En_safeexpmult(exponent, q)
 end
 
 ####################################
@@ -162,229 +147,225 @@ end
 ## Continued fraction
 ####################################
 
-# Gamma-free continued fraction for E_ν(z):
-# https://functions.wolfram.com/GammaBetaErf/ExpIntegralE/10/0001/
+# Even part of the gamma-free continued fraction for exp(z)*E_ν(z) (DLMF 8.19.17):
+#   1/(z+ν - 1ν/(z+ν+2 - 2(ν+1)/(z+ν+4 - ...)))
+# summed by Steed's method.
 function _En_cf_nogamma(
-    ν::T, z::T; maxiter::Union{Nothing,Int}=nothing,
-    throw_on_failure::Bool=true
+    ν::T, z::T; maxiter::Int=50_000, throw_on_failure::Bool=true
 ) where {T}
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
-    B = z + ν
-    Bprev::typeof(B) = z
-    A::typeof(B) = one(B)
-    Aprev::typeof(B) = one(B)
-    previous = Aprev / Bprev
+    tol = 8 * eps(real(T))
+    b = z + ν
+    D = inv(b)
+    delta = total = D
     stable = 0
-
-    for i = 2:cap
-        previous_coefficient = i - 1
-        A, Aprev = z * A + previous_coefficient * Aprev, A
-        B, Bprev = z * B + previous_coefficient * Bprev, B
-        coefficient = ν + previous_coefficient
-        A, Aprev = A + coefficient * Aprev, A
-        B, Bprev = B + coefficient * Bprev, B
-
-        scale = max(abs(A), abs(Aprev), abs(B), abs(Bprev))
-        A /= scale
-        Aprev /= scale
-        B /= scale
-        Bprev /= scale
-
-        current = A / B
-        if i > 4 && _En_converged(
-            current - previous, current, previous, tol
-        )
-            stable += 1
-            stable >= 2 && return current, i, true
-        else
-            stable = 0
-        end
-        previous = current
+    for i = 2:maxiter
+        a = -(i - 1) * (ν + (i - 2))
+        b += 2
+        D = inv(b + a * D)
+        delta *= b * D - 1
+        total += delta
+        stable = _En_converged(delta, total, total, tol) ? stable + 1 : 0
+        stable >= 2 && return total, i, true
     end
-
     throw_on_failure &&
-        throw(IncompleteGammaConvergenceError(:expint_continued_fraction, cap))
-    return A / B, cap, false
+        throw(IncompleteGammaConvergenceError(:expint_continued_fraction, maxiter))
+    return total, maxiter, false
+end
+
+# exp(z)*E_ν(z), evaluated backward from a fixed depth where that depth is known.
+_En_cf(ν::T, z::T) where {T} =
+    _En_fixed_depth(ν, z) ? _En_cf_backward(real(ν), z) : _En_cf_nogamma(ν, z)[1]
+
+# The depth is only known for real ν ≥ 0. It falls short for large z near the negative
+# axis, and q overflows for large ν.
+_En_fixed_depth(ν, z) = false
+_En_fixed_depth(ν::T, z::T) where {T<:Union{Float32,Float64,ComplexF32,ComplexF64}} =
+    isreal(ν) && 0 <= real(ν) <= 200 && 1 <= abs(z) <= 50 && 2 * (abs(z) + real(z)) >= 3
+
+# The truncation error falls like exp(-4*real(sqrt(n*z))), and x = 2*real(sqrt(z))^2.
+# Fitted to reach full precision.
+_En_depth(x::Float32) = ceil(28 / x) + 5
+_En_depth(x::Float64) = ceil(124 / x) + 9
+
+function _En_cf_backward(ν::R, z::Union{R,Complex{R}}) where {R<:Union{Float32,Float64}}
+    n = _En_depth(abs(z) + real(z))
+    b0 = z + ν
+    # The tail below level n is about s - n, where s^2 + (b0 + 1/2)s + z/2 + ν = n*z.
+    h = (b0 + R(0.5)) / 2
+    s = sqrt(h * h + n * z - ν - z / 2) - h
+    # q/p is the fraction below the current level. Start small, as both grow quickly.
+    p = floatmin(R) / eps(R) * one(b0)
+    q = (b0 + n + s) * p
+    while n >= 1
+        q, p = muladd(b0 + 2 * (n - 1), q, -n * (ν + (n - 1)) * p), q
+        n -= 1
+    end
+    return p / q
 end
 
 ####################################
-## Origin expansions
+## Origin expansion
 ####################################
 
-function _En_expand_origin_posint(
-    n, z::T; maxiter::Union{Nothing,Int}=nothing
-) where {T<:AbstractFloat}
-    m = n - 1
-    gammaterm = if m < 100
-        result = one(z)
-        for k = 1:Int(m)
-            result *= -z / k
-        end
-        result
-    else
-        sign = isodd(m) ? -one(m) : one(m)
-        sign * exp(m * log(abs(z)) - loggamma(m + 1))
-    end
-    return _En_expand_origin_posint(n, z, gammaterm, maxiter)
+# The origin expansion cancels as |z| grows, and the continued fraction slows down as it
+# shrinks. For large ν the fraction is always fast, and Γ(1-ν) overflows below -20.
+function _En_use_origin(ν::T, z::T) where {T}
+    R = real(T)
+    -20 <= real(ν) <= precision(R) ÷ 3 || return false
+    abs(imag(ν)) > 2 && _En_use_gamma_series(ν, z) && return false
+    R === BigFloat && return 15 * abs(z) < max(45, precision(R))
+    return abs(z) < (2 * real(ν) < 1 ? 3 : T <: Real ? 1 : 2)
 end
 
-function _En_expand_origin_posint(
-    n, z::Complex{T}; maxiter::Union{Nothing,Int}=nothing
-) where {T<:AbstractFloat}
-    m = n - 1
-    gammaterm = if m < 100
-        result = one(z)
-        for k = 1:Int(m)
-            result *= -z / k
-        end
-        result
-    else
-        exp(m * log(-z) - loggamma(m + 1))
-    end
-    return _En_expand_origin_posint(n, z, gammaterm, maxiter)
+# expm1(a*x)/a and loggamma(1+a)/a, with their limits at a = 0
+_expm1_ratio(a, x) = iszero(a) ? x : expm1(a * x) / a
+_loggamma1p_ratio(a::Union{Float32,Float64,ComplexF32,ComplexF64}) =
+    isreal(a) || _in_near_disc(a) ? _loggamma_near_1_ratio(a) : loggamma(1 + a) / a
+function _loggamma1p_ratio(a::Union{BigFloat,Complex{BigFloat}})
+    # 1 + a loses the low bits of a small a.
+    return abs2(a) < eps(BigFloat) ? -oftype(a, MathConstants.eulergamma) : loggamma(1 + a) / a
 end
 
-function _En_expand_origin_posint(n, z::T, gammaterm::T,
-                                  maxiter::Union{Nothing,Int}) where {T}
-    frac = one(z)
-    gammaterm *= digamma(oftype(real(z), n)) - log(z)
-    sumterm = n == 1 ? zero(z) : frac / (1 - n)
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
+# Σ_{k≥1} (-z)^k / (k! (a+k))
+_En_origin_sum(a::T, z::T) where {T} =
+    T <: Union{Float32,Float64} && z <= 1 ? _En_origin_sum_fixed(a, z) : _En_origin_sum_loop(a, z)
+function _En_origin_sum_loop(a::T, z::T; maxiter::Int=50_000) where {T}
+    tol = 8 * eps(real(T))
+    power = one(z)
+    total = zero(z)
     stable = 0
-
-    for k = 1:cap
-        frac *= -z / k
-        if k != n - 1
-            term = frac / (k + 1 - n)
-            sumterm += term
-            if _En_converged(term, sumterm, one(sumterm), tol)
-                stable += 1
-                stable >= 2 && return gammaterm - sumterm
-            else
-                stable = 0
-            end
-        end
+    for k = 1:maxiter
+        power *= -z / k
+        term = power / (a + k)
+        total += term
+        stable = _En_converged(term, total, one(total), tol) ? stable + 1 : 0
+        stable >= 2 && return total
     end
-    throw(IncompleteGammaConvergenceError(:expint_origin_series, cap))
+    throw(IncompleteGammaConvergenceError(:expint_origin_series, maxiter))
 end
+# For 0 < z ≤ 1 a fixed length is enough, and the divisions do not wait for each other.
+@inline function _En_origin_sum_fixed(a::T, z::T) where {T}
+    signs = _origin_coeffs(T)
+    coeffs = ntuple(k -> @inbounds(signs[k]) / (a + k), Val(length(signs)))
+    return z * @inline(evalpoly(z, coeffs))
+end
+# (-1)^k / k!
+const _ORIGIN_COEFFS64 = ntuple(k -> (-1.0)^k / factorial(k), 18)
+const _ORIGIN_COEFFS32 = ntuple(k -> Float32((-1.0)^k / factorial(k)), 11)
+_origin_coeffs(::Type{Float64}) = _ORIGIN_COEFFS64
+_origin_coeffs(::Type{Float32}) = _ORIGIN_COEFFS32
 
-function _En_expand_origin_general(
-    ν::T, z::T; maxiter::Union{Nothing,Int}=nothing
-) where {T}
-    gammaterm = gamma(1 - ν) * z^(ν - 1)
-    frac = one(z)
-    sumterm = frac / (1 - ν)
-    R = typeof(real(z))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? 50_000 : maxiter
-    stable = 0
-
-    for k = 1:cap
-        frac *= -z / k
-        term = frac / (k + 1 - ν)
-        sumterm += term
-        if _En_converged(term, sumterm, one(sumterm), tol)
-            stable += 1
-            stable >= 2 && return gammaterm - sumterm
-        else
-            stable = 0
-        end
+# E_ν(z) = Γ(a) z^-a - Σ_{k≥0} (-z)^k / (k! (a+k)) with a = 1-ν. The poles at integer
+# ν ≥ 1 cancel. Following Gautschi, combine Γ(a) with the k = 0 term for the order nearest
+# to 1, and then use E_{ν+1}(z) = (exp(-z) - z E_ν(z)) / ν.
+function _En_origin(ν::T, z::T) where {T}
+    steps = max(round(real(ν)) - 1, 0)
+    a = (steps + 1) - ν
+    logz = log(z)
+    result = if 2 * real(ν) < 1
+        gamma(a) * exp(-a * logz) - inv(a)
+    else
+        (_expm1_ratio(a, _loggamma1p_ratio(a)) - _expm1_ratio(a, logz)) * exp(-a * logz)
     end
-    throw(IncompleteGammaConvergenceError(:expint_origin_series, cap))
+    result -= _En_origin_sum(a, z)
+    expz = exp(-z)
+    for k = 1:Int(steps)
+        result = (expz - z * result) / (k - a)
+    end
+    return result
 end
 
 ####################################
 ## Left-half-plane continuation
 ####################################
 
+# Taylor step from start = exp(z0)*E_ν(z0) to exp(z0)*E_ν(z0+delta). The caller
+# multiplies by exp(delta), which is the same for every step.
 function _En_taylor(ν::T, start::T, z0::T, delta::T;
-                    maxiter::Union{Nothing,Int}=nothing) where {T}
-    a = exp(z0) * start
-    total = a
+                    maxiter::Int=max(32, 2 * precision(real(T)))) where {T}
+    tol = 8 * eps(real(T))
+    a = total = start
     delta_prod_fact = -delta
-    R = typeof(real(total))
-    tol = 8 * eps(one(R))
-    cap = isnothing(maxiter) ? max(32, 2 * precision(R)) : maxiter
     stable = 0
-
-    for k = 0:cap
+    for k = 0:maxiter
         a = (delta_prod_fact + a * delta * (ν - k - 1) / (k + 1)) / z0
         total += a
-        if _En_converged(a, total, one(total), tol)
-            stable += 1
-            stable >= 2 && return exp(-z0) * total
-        else
-            stable = 0
-        end
+        stable = _En_converged(a, total, total, tol) ? stable + 1 : 0
+        stable >= 2 && return total
         delta_prod_fact *= -delta / (k + 2)
     end
-    throw(IncompleteGammaConvergenceError(:expint_continuation_series, cap))
+    throw(IncompleteGammaConvergenceError(:expint_continuation_series, maxiter))
 end
 
 function _expint_left_halfplane(
     ν::Complex{T}, z::Complex{T}, expscaled
 ) where {T<:AbstractFloat}
-    reflect = imag(z) < 0
-    rez, imz = real(z), abs(imag(z))
-    original_z = z
-    z = reflect ? conj(z) : z
-    ν = reflect ? conj(ν) : ν
-    R = typeof(real(z))
-    quick = max(64, 2 * precision(R))
-    target = -log(8 * eps(one(R)))
-    s = R(5) * target / (R(16) * sqrt(R(quick)))
-    estimate = 2 * s * sqrt(s^2 - real(z))
-    imstart = max(imz, estimate)
-    z0 = complex(rez, imstart)
-    cf, _, converged = _En_cf_nogamma(ν, z0; maxiter=quick,
-                                      throw_on_failure=false)
+    if imag(z) < 0
+        return conj(_expint_upper_left(conj(ν), conj(z), expscaled))
+    end
+    return _expint_upper_left(ν, z, expscaled)
+end
 
+# For Re(z) ≤ 0 and Im(z) ≥ 0. Im(z) = -0.0 is the lower side of the cut.
+function _expint_upper_left(ν::Complex{T}, z::Complex{T}, expscaled) where {T}
+    rez, imz = reim(z)
+    quick = max(64, 2 * precision(T))
+    s = -5 * log(8 * eps(T)) / (16 * sqrt(T(quick)))
+    imstart = max(imz, 2 * s * sqrt(s^2 - rez))
+    # Rounding errors grow like exp(z) z^(ν-1) along the path. For Im(ν) < 0 that can favour
+    # coming from below the negative axis, and adding the jump across the cut.
+    below = false
+    if imag(ν) < -2 && imz < -2 * rez
+        real(ν) > 1 && (imstart = max(imstart, -2 * rez))
+        r, r0 = abs(z), hypot(rez, imstart)
+        θ, θ0 = angle(z), angle(complex(rez, imstart))
+        # log of the growth over an angle Δ and a ratio ρ of |z|
+        growth(Δ, ρ) = (real(ν) - 1) * log(ρ) - imag(ν) * Δ
+        below = max(growth(θ - T(π), r / -rez), growth(θ + θ0 - 2 * T(π), r / r0)) <
+                growth(θ - θ0, r / r0)
+    end
+    side = below ? -1 : 1
+
+    # Find a start high enough for the continued fraction to converge quickly.
+    z0 = complex(rez, side * imstart)
+    value, _, converged = _En_fixed_depth(ν, z0) ? (_En_cf(ν, z0), 0, true) :
+        _En_cf_nogamma(ν, z0; maxiter=quick, throw_on_failure=false)
     doublings = 0
     while !converged
-        imstart *= 2
-        z0 = complex(rez, imstart)
-        cf, _, converged = _En_cf_nogamma(ν, z0; maxiter=quick,
-                                          throw_on_failure=false)
-        doublings += 1
-        doublings > 4 * precision(R) + 64 &&
+        (doublings += 1) > 4 * precision(T) + 64 &&
             throw(IncompleteGammaConvergenceError(:expint_left_halfplane, quick))
+        imstart *= 2
+        z0 = complex(rez, side * imstart)
+        value, _, converged = _En_cf_nogamma(ν, z0; maxiter=quick, throw_on_failure=false)
     end
 
-    if imz > 0 && z0 == z
-        result = expscaled ? cf : _En_safeexpmult(-z0, cf)
-        return reflect ? conj(result) : result
-    end
-
-    start = _En_safeexpmult(-z0, cf)
-    distance = imstart - imz
-    nsteps = ceil(Int, 2 * distance)
+    # Step down to z. The Taylor series has radius |z0|, so keep the steps well below that.
+    distance = imstart - side * imz
+    nsteps = ceil(Int, abs(z) < 2 ? 2 * distance : distance)
     nsteps > 1_000_000 &&
         throw(IncompleteGammaConvergenceError(:expint_left_halfplane, nsteps))
-    delta = (imz - imstart) * im / nsteps
-    for _ = 1:nsteps
-        start = _En_taylor(ν, start, z0, delta)
-        z0 += delta
-    end
-
-    result = reflect ? conj(start) : start
-    if iszero(imz)
-        x = real(z)
-        upper_lip = !signbit(imag(original_z))
-        branchsign = upper_lip ? 1 : -1
-        if isreal(ν)
-            logabs, sign = logabsgamma(real(ν))
-            jump_half = sign * oftype(x, π) *
-                        exp((real(ν) - 1) * log(-x) - logabs)
-            result = real(result) - branchsign * jump_half * im
-        elseif !upper_lip
-            branchjump = 2 * oftype(x, π) *
-                         exp((ν - 1) * log(-x) - loggamma(ν)) * im
-            result += branchjump
+    if nsteps > 0
+        delta = -side * distance * im / nsteps
+        expdelta = exp(delta)
+        for _ = 1:nsteps
+            value = expdelta * _En_taylor(ν, value, z0, delta)
+            z0 += delta
         end
     end
-    return expscaled ? _En_safeexpmult(original_z, result) : result
+
+    on_cut = iszero(imz)
+    lower_side = on_cut && signbit(imz)
+    shift = expscaled ? z : zero(z)
+    expscaled || (value = _En_safeexpmult(-z, value))
+    if on_cut && isreal(ν)
+        # The jump is imaginary and symmetric, and the real part is exact.
+        logabs, sgn = logabsgamma(real(ν))
+        half_jump = sgn * T(π) * exp(real(shift) + (real(ν) - 1) * log(-rez) - logabs)
+        return complex(real(value), lower_side ? half_jump : -half_jump)
+    end
+    if below != lower_side
+        jump = 2 * T(π) * im * exp(shift + (ν - 1) * log(-z) - loggamma(ν))
+        value += lower_side ? jump : -jump
+    end
+    return value
 end
